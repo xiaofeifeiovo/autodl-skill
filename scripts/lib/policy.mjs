@@ -1058,9 +1058,8 @@ const PRIORITY_CREDENTIAL_FILENAMES = new Set([
   ".env",
 ]);
 
-/** Top-level symlinked filenames inside agent dot-dirs that represent credentials (not CLAUDE.md/AGENTS.md). */
-const AGENT_CREDENTIAL_SYMLINK_PATTERN =
-  /(?:cred|token|auth|secret|key|oauth|session|mcp|cookie|netrc|passwd|password|\.env)/i;
+/** Non-secret prompt documents (`*.md`) symlinked into agent dot-dirs (e.g. `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`). */
+const AGENT_PROMPT_DOC_PATTERN = /\.md$/i;
 
 /** Subdirectory names inside `~/.config/<app>/` that are agent skill symlink registries, not credentials. */
 const SKIP_CONFIG_DEPTH2_SUBDIRS = new Set(["skills"]);
@@ -1155,18 +1154,18 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       return;
     }
 
-    // Always visit priority credential files, symlinks, and regular files BEFORE descending
-    // into subdirectories (so large sibling caches like `~/.kube/cache` or 60 cached models
-    // under `~/.cache/huggingface/hub` or 2,000 filler files in `~/.aws` can never exhaust
-    // the scan budget before credentials are reached!).
+    // Always visit priority credential files, symlinks, and priority `~/.config` subdirs
+    // BEFORE bulk regular files or arbitrary subdirectories (so 2,000 filler files in `~/.aws`,
+    // 500+ stray files in `~/.config`, or large caches in `~/.kube/cache` / `~/.cache/huggingface/hub`
+    // can never exhaust the scan budget before credentials are reached!).
     const entryRank = (entry) => {
       if (!entry.isDirectory()) {
         if (PRIORITY_CREDENTIAL_FILENAMES.has(entry.name.toLowerCase())) return 0;
         if (entry.isSymbolicLink()) return 1;
-        return 2;
+        return 3;
       }
       if (depth === 1 && topDotName === ".config" && PRIORITY_CONFIG_SUBDIRS.has(entry.name)) {
-        return 3;
+        return 2;
       }
       return 4;
     };
@@ -1254,10 +1253,10 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
           // Ignore unreadable/vanished entries.
         }
       } else if (sub.isSymbolicLink()) {
-        // Protect symlinked credential files (e.g. `.credentials.json`, `oauth_creds.json`,
-        // `mcp.json`, `auth.json`), without blocking project repos linked from prompt files
-        // like `~/.claude/CLAUDE.md -> ~/proj/CLAUDE.md`.
-        if (!AGENT_CREDENTIAL_SYMLINK_PATTERN.test(sub.name)) continue;
+        // Deny by default for all top-level file symlinks (including `settings.json`, `config.json`,
+        // `.credentials.json`, `oauth_creds.json`, `mcp.json`, `auth.json`), skipping ONLY markdown
+        // prompt documents (`*.md`, e.g. `~/.claude/CLAUDE.md -> ~/proj/CLAUDE.md`).
+        if (AGENT_PROMPT_DOC_PATTERN.test(sub.name)) continue;
         const st = tryStatDevIno(subPath);
         if (!st || !st.isDirectory) {
           addIfSpecific(subPath);
@@ -1281,6 +1280,12 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       }
       for (const sub of subEntries) {
         if (allowedSubs.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
+        // Skip non-secret markdown prompt symlinks (e.g. `~/.codex/AGENTS.md -> ~/proj/AGENTS.md`)
+        // while keeping direct access to `~/.codex/AGENTS.md` blocked via `isHomeDotEntry`.
+        if (sub.isSymbolicLink() && AGENT_PROMPT_DOC_PATTERN.test(sub.name)) {
+          const st = tryStatDevIno(join(full, sub.name));
+          if (!st || !st.isDirectory) continue;
+        }
         addIfSpecific(join(full, sub.name));
       }
       continue;

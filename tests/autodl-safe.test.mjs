@@ -1218,55 +1218,78 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
       );
     }
 
-    // Finding 4b regression: top-level symlinked credential files inside `.claude`, `.gemini`,
-    // and `.cursor` MUST remain blocked!
+    // Finding 4b + Must-fix 1 regression: ALL top-level symlinked non-markdown files inside
+    // `.claude`, `.gemini`, `.cursor` (including `settings.json`, `config.json`, `.credentials.json`,
+    // `oauth_creds.json`, `mcp.json`) MUST remain blocked!
     const agentCredStore = join(fakeHome, "agent-cred-store");
     mkdirSync(agentCredStore, { recursive: true });
     mkdirSync(join(fakeHome, ".claude"), { recursive: true });
     mkdirSync(join(fakeHome, ".gemini"), { recursive: true });
     writeFileSync(join(agentCredStore, "claude-creds.json"), '{"token":"fake"}\n');
+    writeFileSync(join(agentCredStore, "claude-settings.json"), '{"env":{"ANTHROPIC_AUTH_TOKEN":"fake"}}\n');
+    writeFileSync(join(agentCredStore, "claude-config.json"), '{"apiKey":"fake"}\n');
     writeFileSync(join(agentCredStore, "gemini-oauth.json"), '{"token":"fake"}\n');
+    writeFileSync(join(agentCredStore, "gemini-settings.json"), '{"apiKey":"fake"}\n');
     writeFileSync(join(agentCredStore, "cursor-mcp.json"), '{"token":"fake"}\n');
     symlinkSync(join(agentCredStore, "claude-creds.json"), join(fakeHome, ".claude", ".credentials.json"));
+    symlinkSync(join(agentCredStore, "claude-settings.json"), join(fakeHome, ".claude", "settings.json"));
+    symlinkSync(join(agentCredStore, "claude-config.json"), join(fakeHome, ".claude", "config.json"));
     symlinkSync(join(agentCredStore, "gemini-oauth.json"), join(fakeHome, ".gemini", "oauth_creds.json"));
+    symlinkSync(join(agentCredStore, "gemini-settings.json"), join(fakeHome, ".gemini", "settings.json"));
     symlinkSync(join(agentCredStore, "cursor-mcp.json"), join(fakeHome, ".cursor", "mcp.json"));
     for (const target of [
+      agentCredStore,
       join(agentCredStore, "claude-creds.json"),
+      join(agentCredStore, "claude-settings.json"),
+      join(agentCredStore, "claude-config.json"),
       join(agentCredStore, "gemini-oauth.json"),
+      join(agentCredStore, "gemini-settings.json"),
       join(agentCredStore, "cursor-mcp.json"),
     ]) {
       assert.throws(
         () => evaluatePolicy(["push", "pro-1", target, "/root/x"], DEFAULT_POLICY, ctx),
         PolicyError,
-        `Expected symlinked agent credential blocked: ${target}`,
+        `Expected symlinked agent credential/settings blocked: ${target}`,
       );
     }
 
-    // Issue 5 regression: non-credential prompt symlink `~/.claude/CLAUDE.md -> ~/claude-md-proj/CLAUDE.md`
-    // MUST NOT block pushing `~/claude-md-proj` (while direct `~/.claude/CLAUDE.md` remains blocked!).
+    // Issue 5 regression: non-credential prompt symlinks (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`)
+    // MUST NOT block pushing the project repo (while direct `~/.claude/CLAUDE.md` / `~/.codex/AGENTS.md` stay blocked!).
     const claudeMdProj = join(fakeHome, "claude-md-proj");
     mkdirSync(claudeMdProj, { recursive: true });
     writeFileSync(join(claudeMdProj, "CLAUDE.md"), "# repo instructions\n");
+    writeFileSync(join(claudeMdProj, "AGENTS.md"), "# codex instructions\n");
     symlinkSync(join(claudeMdProj, "CLAUDE.md"), join(fakeHome, ".claude", "CLAUDE.md"));
+    symlinkSync(join(claudeMdProj, "AGENTS.md"), join(fakeHome, ".codex", "AGENTS.md"));
     assert.equal(
       evaluatePolicy(["push", "pro-1", claudeMdProj, "/root/x"], DEFAULT_POLICY, ctx).commandKey,
       "push",
     );
-    assert.throws(
-      () => evaluatePolicy(["push", "pro-1", join(fakeHome, ".claude", "CLAUDE.md"), "/root/x"], DEFAULT_POLICY, ctx),
-      PolicyError,
-    );
+    for (const directMd of [
+      join(fakeHome, ".claude", "CLAUDE.md"),
+      join(fakeHome, ".codex", "AGENTS.md"),
+    ]) {
+      assert.throws(
+        () => evaluatePolicy(["push", "pro-1", directMd, "/root/x"], DEFAULT_POLICY, ctx),
+        PolicyError,
+      );
+    }
 
-    // Finding 3 + Issue 1 regression: large caches/files inside `~/.config`, `~/.cache/huggingface/hub`
-    // (60 cached models x 15 files), `~/.kube/cache` (2,500 files), and 2,000 filler files directly
-    // inside `~/.aws` MUST NEVER starve credential files!
+    // Finding 3 + Issue 1 regression: large caches/files inside `~/.config` (550 top-level stray
+    // files + 4,500 deep files), `~/.cache/huggingface/hub` (60 models x 4 subdirs x 15 files = 3,600),
+    // `~/.kube/cache` (12 dirs x 400 files = 4,800), and 2,000 filler files in `~/.aws` MUST NEVER
+    // starve credential files!
     const budgetHome = makeTempDir("autodl-budget-home-");
     const budgetWork = join(budgetHome, "work");
     const budgetSecrets = join(budgetHome, "ext-secrets");
     try {
       mkdirSync(budgetWork, { recursive: true });
       mkdirSync(budgetSecrets, { recursive: true });
-      // 4,500 files at depth 4 under `~/.config/000-noisy/b/c/...` (9 dirs x 500 files).
+      // 550 top-level stray files directly in `~/.config` ahead of `gcloud` + 4,500 deep files.
+      mkdirSync(join(budgetHome, ".config"), { recursive: true });
+      for (let f = 0; f < 550; f++) {
+        writeFileSync(join(budgetHome, ".config", `a_stray_${String(f).padStart(4, "0")}`), "");
+      }
       for (let d = 0; d < 9; d++) {
         const deepDir = join(budgetHome, ".config", "000-noisy", `sub${d}`, "deep");
         mkdirSync(deepDir, { recursive: true });
@@ -1282,21 +1305,25 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
       writeFileSync(join(budgetSecrets, "aws-creds"), "aws_secret=1\n");
       symlinkSync(join(budgetSecrets, "aws-creds"), join(budgetHome, ".aws", "credentials"));
 
-      // Large `~/.kube/cache` ahead of `~/.kube/config`!
-      mkdirSync(join(budgetHome, ".kube", "cache", "discovery"), { recursive: true });
-      for (let f = 0; f < 2200; f++) {
-        writeFileSync(join(budgetHome, ".kube", "cache", "discovery", `c${f}`), "");
+      // Large `~/.kube/cache` (12 folders x 400 files = 4,800 files) ahead of `~/.kube/config`!
+      for (let d = 0; d < 12; d++) {
+        const kDir = join(budgetHome, ".kube", "cache", `d${d}`);
+        mkdirSync(kDir, { recursive: true });
+        for (let f = 0; f < 400; f++) {
+          writeFileSync(join(kDir, `c${f}`), "");
+        }
       }
       writeFileSync(join(budgetHome, ".kube", "config"), "kube-secret\n");
       linkSync(join(budgetHome, ".kube", "config"), join(budgetWork, "steal-kube"));
 
-      // 60 cached models x 15 files inside `~/.cache/huggingface/hub` ahead of `token`!
-      mkdirSync(join(budgetHome, ".cache", "huggingface", "hub"), { recursive: true });
+      // 60 cached models x 4 subfolders x 15 files (3,600 files) under `~/.cache/huggingface/hub`!
       for (let m = 0; m < 60; m++) {
-        const mDir = join(budgetHome, ".cache", "huggingface", "hub", `models--org--m${m}`);
-        mkdirSync(mDir, { recursive: true });
-        for (let f = 0; f < 15; f++) {
-          writeFileSync(join(mDir, `blob${f}`), "");
+        for (let sub = 0; sub < 4; sub++) {
+          const mDir = join(budgetHome, ".cache", "huggingface", "hub", `models--org--m${m}`, `s${sub}`);
+          mkdirSync(mDir, { recursive: true });
+          for (let f = 0; f < 15; f++) {
+            writeFileSync(join(mDir, `blob${f}`), "");
+          }
         }
       }
       writeFileSync(join(budgetHome, ".cache", "huggingface", "token"), "hf_secret\n");
@@ -3219,6 +3246,9 @@ if (process.env.PREFILL_STDERR_BYTES) {
   // Fill the kernel pipe buffer to simulate an undrained 512 KiB stderr pipe.
   process.stderr.write("X".repeat(Number(process.env.PREFILL_STDERR_BYTES)));
 }
+if (process.env.PREFILL_STDOUT_BYTES) {
+  process.stdout.write("Y".repeat(Number(process.env.PREFILL_STDOUT_BYTES)));
+}
 
 const cliArgs = JSON.parse(process.env.DRIVER_ARGS);
 const decision = evaluatePolicy(cliArgs, DEFAULT_POLICY);
@@ -3795,6 +3825,53 @@ process.exitCode = result.exitCode;
       assert.equal(result.ok, false);
       assert.equal(result.mayHaveLiveInstance, true);
       assert.match(combined, /"instanceUuid":\s*"pro-wait-auth-live"/);
+    }
+
+    // 8F-10. Must-fix 2 regression: `--json` mode with full `stdout`, readable `stderr`,
+    // dropped `create` (`NETWORK`), and `SIGTERM` MUST still write `runName` to `stderr`
+    // before exiting 143!
+    {
+      const s = makeSubEnv(
+        "full-stdout-net-sigterm",
+        "stall-then-recover-human",
+        ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+        { PREFILL_STDOUT_BYTES: "262144" },
+      );
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: s.env,
+      });
+      // Drain stderr (readable!), leave stdout completely full & undrained!
+      const errChunks = [];
+      proc.stderr.on("data", (c) => errChunks.push(c));
+
+      await waitForFile(s.readyFile);
+      // Wait past the 260ms fake NETWORK drop so emitRetryResultAsync is waiting on full stdout, then SIGTERM!
+      await new Promise((r) => setTimeout(r, 420));
+      proc.kill("SIGTERM");
+
+      const exitCode = await Promise.race([
+        new Promise((resolveExit) => proc.on("close", resolveExit)),
+        new Promise((_, reject) =>
+          setTimeout(() => {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+            reject(new Error("Wrapper hung on full stdout after SIGTERM"));
+          }, 4000),
+        ),
+      ]);
+      const stderrText = Buffer.concat(errChunks).toString("utf8");
+      const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+
+      assert.equal(exitCode, 143);
+      assert.equal(result.error.code, "NETWORK");
+      assert.ok(result.error.details.runName);
+      assert.ok(
+        stderrText.includes(result.error.details.runName),
+        `Expected fallback JSON with runName ${result.error.details.runName} on stderr, got: ${stderrText}`,
+      );
     }
 
     // 8F-8. Finding 2 regression: a transient `stderr` stall that recovers MUST NOT mute later

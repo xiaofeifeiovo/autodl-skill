@@ -760,10 +760,6 @@ export function emitRetryResult(
 }
 
 /**
- * Async variant of `emitRetryResult` that awaits bounded delivery to `stdout`/`stderr`
- * without ever hanging on a full/undrained pipe.
- */
-/**
  * Async variant of `emitRetryResult` that awaits delivery to `stdout`/`stderr`:
  * - For `ok: true` or errors with `mayHaveLiveInstance: true` (where losing the UUID or
  *   `runName` leaves a running GPU unreported), waits for drain (`timeoutMs: 0`) while
@@ -806,8 +802,20 @@ export async function emitRetryResultAsync(
         timeoutMs: effectiveTimeoutMs,
         signal,
       });
-      if (outRes.delivered || outRes.aborted) {
-        return { delivered: outRes.delivered, aborted: Boolean(outRes.aborted) };
+      if (outRes.delivered) {
+        return { delivered: true, aborted: false };
+      }
+      if (outRes.aborted) {
+        // Must-fix 2: when a signal aborts a stalled stdout write, make one short (500ms)
+        // best-effort fallback write to stderr so `runName` / `instanceUuid` still reaches
+        // a readable stderr before exiting with the signal code!
+        if (!result.outputDead?.stderr) {
+          await writeStreamChecked(stderr, payload, {
+            isDead: false,
+            timeoutMs: Math.min(timeoutMs, 500),
+          });
+        }
+        return { delivered: false, aborted: true };
       }
     }
     if (!result.outputDead?.stderr) {
