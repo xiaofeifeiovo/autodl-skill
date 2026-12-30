@@ -23,13 +23,13 @@ description: >-
 2. **只调用 `autodl-safe.mjs`，除 `<cmd> --help` 外始终加 `--json`**：禁止绕过封装直接调用原始 `autodl` 或 `/usr/bin/security`，禁止尝试修改 `~/.config/autodl-safe/policy.json`。`--json` 模式下 stdout 为纯 JSON（`{"ok": true, "data": ...}` 或 `{"ok": false, "error": ...}`）；查看子命令帮助时仅传 `<cmd> --help`（不混用 `--json`）。
    - 注意：`exec`、`run`、`deploy` 会**透传远端进程退出码**（例如退出码 `5` 可能来自远端命令，而非 `GUARD_BLOCKED` / `INSUFFICIENT_BALANCE`），务必以 stdout JSON 中的 `ok`、`error.code` 与 `data.exitCode` 为准。
 3. **计费前必须获用户明确确认（硬规则）**：
-   - 在执行**任何会启动或维持计费的命令（`create`、`start`、`run`、`deploy`）之前**，除非用户在本轮对话中已经明确指定了全部关键参数并直接授权开机，否则**必须先向用户列出并获得明确同意**：
-     - 操作类型（新建实例 vs 开启已有实例）
-     - GPU 规格与卡数（`--gpu` / `--num`）
+   - 在执行**任何会启动或维持计费的命令（`create`、`retry-create`、`start`、`run`、`deploy`）之前**，除非用户在本轮对话中已经明确指定了全部关键参数并直接授权开机，否则**必须先向用户列出并获得明确同意**：
+     - 操作类型（新建实例 / 自动轮询抢卡 vs 开启已有实例）
+     - GPU 规格与卡数（`--gpu` / `--gpu-candidates` / `--num`）
      - TTL 自动关机时长（`--ttl`）与结束后动作（`poweroff` / `keep` / `--detach`）
      - 当前账户余额（来自 `account --json`）与大致计费意识
-   - 以下变更**必须重新征得用户确认**：改用不同/更贵的 GPU 规格重试、使用 `guard ttl` 延长运行时长、使用 `deploy --detach`、或使用 `--on-finish keep` 保持运行。
-   - 获得确认后，在 `create`、`start`、`run`、`deploy` 上显式附加 `--confirm-billing`（代码层强制检查该确认开关）。
+   - 以下变更**必须重新征得用户确认**：改用不同/更贵的 GPU 规格重试、开启 `retry-create` 自动轮询或更改候选列表、使用 `guard ttl` 延长运行时长、使用 `deploy --detach`、或使用 `--on-finish keep` 保持运行。
+   - 获得确认后，在 `create`、`retry-create`、`start`、`run`、`deploy` 上显式附加 `--confirm-billing`（代码层强制检查该确认开关）。
 4. **实例生命周期、状态核验与成本原则（AutoDL 按开机时长计费，与是否使用 GPU 无关）**：
    - **按需开机，闲置即关机（不空转）**：
      - 正在执行计算、安装环境、上传/下载数据，或用户明确要求保持开机时，保持运行并始终带合理 `--ttl` 兜底（默认 `2h`，上限默认 `4h`）。
@@ -48,6 +48,11 @@ description: >-
    - 不要在 `exec`/`push`/`files` 上加 `--start`（已拦截，因不带 TTL）；需开机请先征得用户确认后执行 `start <id> --ttl 2h --wait --confirm-billing --json`。
    - 远程递归删除（`files rm`）已由代码护栏禁止。
    - 代码与大文件统一放数据盘 `/root/autodl-tmp/`（系统盘 `/root` 仅 30 GB）。
+6. **云端无余量（`NO_STOCK`，退出码 6）处理流程**：
+   1. 若刚才传了 `--region`，先去掉 `--region` 同规格重试一次（不增加费用，禁止无限重试）；
+   2. 查 `ls --json` 看是否有显存足够的已关机实例可复用；
+   3. 向用户汇报无余量，给出明确选项：**① 换备选卡**（结合 `gpus --json` 给 2–3 个相近显存备选，严禁擅自升级更贵规格）；**② 复用已有实例**；**③ 开启有上限自动轮询重试（`retry-create`，默认间隔 `15s`、总上限 `10m`）**；**④ 暂缓**；
+   4. 仅当用户明确选择自动重试或本轮已事先授权备选列表时，调用 `retry-create`（支持 `--gpu <spec>` 或 `--gpu-candidates <a,b,c>`，须带 `--confirm-billing`）；若 `retry-create` 因非 `NO_STOCK` 错误或中断退出，**立即运行 `ls --json`** 核查有无残留实例。
 
 ## 标准执行步骤
 
@@ -77,6 +82,7 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" account --json
 | **纯计算一次性任务（无需回传文件）** | `run "<cmd>" --gpu 4090 --sync ./src --ttl 2h --confirm-billing`（默认 `--on-finish poweroff`） |
 | **需回传产物的任务（安全下载）** | `run "<cmd>" --gpu 4090 --sync ./src --on-finish keep --ttl 2h --confirm-billing` → `queue add <id> <remote> ./outputs --download --checksum --wait` → `queue ls` 核验 `skipped: []` → `stop <id>` → `ls` 核验 `shutdown` |
 | 长期调试：建卡 → 执行 → 关机 | `create --gpu 4090 --ttl 2h --wait --confirm-billing` → `push` / `exec` → `stop <id>` → `ls` 核验 `shutdown` |
+| 云端无余量：有上限轮询抢卡 | `retry-create (--gpu 4090D \| --gpu-candidates 4090D,4090,3090) [--interval 15s] [--max-wait 10m] --ttl 2h --wait --confirm-billing`（仅获用户授权后使用；异常/中断退出须 `ls` 核查） |
 | 复用已有已关机实例 | `start <id> --ttl 2h --wait --confirm-billing`（检查 `inInstanceTimer`）→ `exec <id> "<cmd>"` → `stop <id>` → `ls` 核验 `shutdown` |
 | 部署公开 Git 仓库 | `deploy owner/repo --gpu 4090 --start "<cmd>" --ttl 2h --confirm-billing` → `ls` 核验 `shutdown` |
 | 续传/安全目录传输 | `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` |

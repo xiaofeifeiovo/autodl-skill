@@ -26,7 +26,20 @@ export const EXIT_CODE = {
   AUTH: 3,
   NOT_FOUND: 4,
   GUARD_BLOCKED: 5,
+  NO_STOCK: 6,
+  TIMEOUT: 7,
+  SSH: 8,
 };
+
+export const RETRY_CREATE_LIMITS = Object.freeze({
+  defaultInterval: "15s",
+  minIntervalSeconds: 10,
+  maxIntervalSeconds: 300, // 5m
+  defaultMaxWait: "10m",
+  minMaxWaitSeconds: 10,
+  maxMaxWaitSeconds: 1800, // 30m
+  maxCandidates: 7,
+});
 
 export const OFFICIAL_BASE_URL = "https://api.autodl.com";
 
@@ -450,6 +463,30 @@ const COMMAND_SCHEMAS = {
     options: {
       "--confirm-billing": { type: "boolean", wrapperOnly: true },
       "--gpu": { type: "string" },
+      "--num": { type: "int" },
+      "--image": { type: "string" },
+      "--cuda": { type: "string" },
+      "--region": { type: "string", variadic: true },
+      "--disk": { type: "int" },
+      "--name": { type: "string" },
+      "--ttl": { type: "duration" },
+      "--start-command": { type: "string" },
+      "--min-balance": { type: "number" },
+      "--wait": { type: "boolean" },
+      "--no-stock-check": { type: "boolean" },
+    },
+  },
+  "retry-create": {
+    minPos: 0,
+    maxPos: 0,
+    builtin: true,
+    billing: true,
+    options: {
+      "--confirm-billing": { type: "boolean", wrapperOnly: true },
+      "--gpu": { type: "string", conflictsWith: "--gpu-candidates" },
+      "--gpu-candidates": { type: "string", conflictsWith: "--gpu" },
+      "--interval": { type: "duration" },
+      "--max-wait": { type: "duration" },
       "--num": { type: "int" },
       "--image": { type: "string" },
       "--cuda": { type: "string" },
@@ -1604,6 +1641,195 @@ export function parseStrictArgs(argv) {
   };
 }
 
+function parseGpuCandidates(raw) {
+  const segments = raw.split(",");
+  const seen = new Set();
+  const candidates = [];
+
+  for (const seg of segments) {
+    const trimmed = seg.trim();
+    if (!trimmed) {
+      throw new PolicyError(
+        `参数 --gpu-candidates 包含空项："${raw}"`,
+        "请传入逗号分隔的非空 GPU 规格列表（如 `--gpu-candidates 4090D,4090,3090`，最多 7 个）。",
+        { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+      );
+    }
+    if (trimmed.startsWith("-")) {
+      throw new PolicyError(
+        `安全护栏已拦截异常 GPU 候选规格 "${trimmed}"：不允许以 '-' 开头。`,
+        "请检查 --gpu-candidates 列表中的 GPU 规格名。",
+      );
+    }
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(trimmed);
+    }
+  }
+
+  if (candidates.length === 0) {
+    throw new PolicyError(
+      "参数 --gpu-candidates 不能为空",
+      "示例：`--gpu-candidates 4090D,4090,3090`。",
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+  if (candidates.length > RETRY_CREATE_LIMITS.maxCandidates) {
+    throw new PolicyError(
+      `参数 --gpu-candidates 最多允许 ${RETRY_CREATE_LIMITS.maxCandidates} 个 GPU 规格，实际收到 ${candidates.length} 个`,
+      "请精简备选列表（AutoDL Pro 实例共支持 7 种 GPU 规格）。",
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+
+  return candidates;
+}
+
+function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, pathCtx }) {
+  const hasGpu = subParsed.has("--gpu");
+  const hasCandidates = subParsed.has("--gpu-candidates");
+
+  if (hasGpu === hasCandidates) {
+    throw new PolicyError(
+      hasGpu
+        ? "命令 `retry-create` 不能同时指定 `--gpu` 与 `--gpu-candidates`"
+        : "命令 `retry-create` 必须指定 `--gpu <spec>` 或 `--gpu-candidates <csv>` 之一",
+      "示例：`retry-create --gpu 4090D --confirm-billing --json` 或 `retry-create --gpu-candidates 4090D,4090,3090 --confirm-billing --json`。",
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+
+  let candidates;
+  if (hasGpu) {
+    const trimmed = subParsed.get("--gpu").trim();
+    if (trimmed.startsWith("-")) {
+      throw new PolicyError(
+        `安全护栏已拦截异常 GPU 规格 "${trimmed}"：不允许以 '-' 开头。`,
+        "请传入有效的 GPU 规格名（运行 `gpus --json` 查看）。",
+      );
+    }
+    candidates = [trimmed];
+  } else {
+    candidates = parseGpuCandidates(subParsed.get("--gpu-candidates"));
+  }
+
+  const rawInterval = subParsed.get("--interval") ?? RETRY_CREATE_LIMITS.defaultInterval;
+  const intervalSeconds = parseDurationSeconds(rawInterval);
+  if (!intervalSeconds) {
+    throw new PolicyError(`无法解析 --interval "${rawInterval}"`, "示例格式：15s、30s、1m。", {
+      code: "USAGE",
+      exitCode: EXIT_CODE.USAGE,
+    });
+  }
+  if (intervalSeconds < RETRY_CREATE_LIMITS.minIntervalSeconds) {
+    throw new PolicyError(
+      `安全护栏已拦截：--interval ${rawInterval}（${intervalSeconds}s）低于硬下限 ${RETRY_CREATE_LIMITS.minIntervalSeconds}s。`,
+      "为避免高频轮询触发平台限流，--interval 不得低于 10s（允许范围：10s–5m）。",
+      { code: "GUARD_BLOCKED", exitCode: EXIT_CODE.GUARD_BLOCKED },
+    );
+  }
+  if (intervalSeconds > RETRY_CREATE_LIMITS.maxIntervalSeconds) {
+    throw new PolicyError(
+      `安全护栏已拦截：--interval ${rawInterval}（${intervalSeconds}s）超过硬上限 5m（${RETRY_CREATE_LIMITS.maxIntervalSeconds}s）。`,
+      "请将 --interval 控制在 10s–5m 之间。",
+      { code: "GUARD_BLOCKED", exitCode: EXIT_CODE.GUARD_BLOCKED },
+    );
+  }
+
+  const rawMaxWait = subParsed.get("--max-wait") ?? RETRY_CREATE_LIMITS.defaultMaxWait;
+  const maxWaitSeconds = parseDurationSeconds(rawMaxWait);
+  if (!maxWaitSeconds) {
+    throw new PolicyError(`无法解析 --max-wait "${rawMaxWait}"`, "示例格式：5m、10m、30m。", {
+      code: "USAGE",
+      exitCode: EXIT_CODE.USAGE,
+    });
+  }
+  if (maxWaitSeconds < RETRY_CREATE_LIMITS.minMaxWaitSeconds) {
+    throw new PolicyError(
+      `安全护栏已拦截：--max-wait ${rawMaxWait}（${maxWaitSeconds}s）低于硬下限 ${RETRY_CREATE_LIMITS.minMaxWaitSeconds}s。`,
+      "请将 --max-wait 控制在 10s–30m 之间。",
+      { code: "GUARD_BLOCKED", exitCode: EXIT_CODE.GUARD_BLOCKED },
+    );
+  }
+  if (maxWaitSeconds > RETRY_CREATE_LIMITS.maxMaxWaitSeconds) {
+    throw new PolicyError(
+      `安全护栏已拦截：--max-wait ${rawMaxWait}（${maxWaitSeconds}s）超过硬上限 30m（${RETRY_CREATE_LIMITS.maxMaxWaitSeconds}s）。`,
+      "为防止无人值守长时间轮询，--max-wait 不得超过 30m（允许范围：10s–30m）。",
+      { code: "GUARD_BLOCKED", exitCode: EXIT_CODE.GUARD_BLOCKED },
+    );
+  }
+
+  if (subParsed.get("--confirm-billing") !== true) {
+    throw new PolicyError(
+      "安全护栏已拦截 `retry-create`：该操作会启动或维持 GPU 计费，缺少必需确认参数 --confirm-billing。",
+      "请先向用户展示候选 GPU 规格与卡数、重试间隔与总上限、TTL 及当前余额并获得明确同意，再附加 --confirm-billing 执行。",
+    );
+  }
+
+  // Child upstream invocations always pass `--json` (so stdout is deterministic JSON)
+  // and OMIT `--wait` (boot waiting is handled after allocation with clean interrupt stop).
+  const childGlobalArgs = ["--json"];
+  if (globalParsed.get("--verbose") === true) childGlobalArgs.push("--verbose");
+  if (globalParsed.get("--no-color") === true) childGlobalArgs.push("--no-color");
+  if (globalParsed.has("--lang")) childGlobalArgs.push(`--lang=${globalParsed.get("--lang")}`);
+
+  const sharedCreateFlags = [];
+  for (const [optName, optDef] of Object.entries(COMMAND_SCHEMAS.create.options)) {
+    if (optName === "--gpu" || optName === "--wait") continue;
+    if (!subParsed.has(optName)) continue;
+    const val = subParsed.get(optName);
+    if (optDef.type === "boolean") {
+      if (val === true) sharedCreateFlags.push(optName);
+    } else if (optDef.variadic) {
+      for (const item of val) {
+        sharedCreateFlags.push(`${optName}=${item}`);
+      }
+    } else {
+      sharedCreateFlags.push(`${optName}=${val}`);
+    }
+  }
+
+  // Validate EVERY candidate GPU up front through `evaluatePolicy(["create", ...])`
+  // so every guardrail (allowedGpus, maxTtl, maxGpus, maxDiskGb, minBalanceYuan,
+  // canonical `--opt=val` reconstruction) is verified before any attempt runs.
+  const candidatePlans = [];
+  for (const candidateGpu of candidates) {
+    const candidateDecision = evaluatePolicy(
+      [...childGlobalArgs, "create", `--gpu=${candidateGpu}`, ...sharedCreateFlags],
+      policy,
+      pathCtx,
+    );
+    candidatePlans.push({
+      gpu: candidateGpu,
+      forwardArgs: candidateDecision.forwardArgs,
+      injected: candidateDecision.injected,
+    });
+  }
+
+  return {
+    commandKey: "retry-create",
+    builtin: true,
+    isHelp: false,
+    requiresToken: true,
+    forwardArgs: [],
+    injected: candidatePlans[0].injected,
+    wantsJson,
+    retryPlan: {
+      candidates: candidatePlans,
+      interval: rawInterval,
+      intervalSeconds,
+      intervalMs: intervalSeconds * 1000,
+      maxWait: rawMaxWait,
+      maxWaitSeconds,
+      maxWaitMs: maxWaitSeconds * 1000,
+      wait: subParsed.get("--wait") === true,
+      wantsJson,
+      childGlobalArgs,
+    },
+  };
+}
+
 /**
  * Evaluate raw upstream CLI arguments against the active safety policy.
  * Returns canonically reconstructed `forwardArgs` and metadata, or throws `PolicyError`.
@@ -1659,6 +1885,17 @@ export function evaluatePolicy(
         `请仅运行 \`node scripts/autodl-safe.mjs ${cmdParts.join(" ")} --help\` 查看帮助。`,
       );
     }
+    if (schema?.builtin) {
+      return {
+        commandKey,
+        builtin: true,
+        isHelp: true,
+        requiresToken: false,
+        forwardArgs: [],
+        injected: [],
+        wantsJson: false,
+      };
+    }
     return {
       commandKey,
       requiresToken: false,
@@ -1688,6 +1925,16 @@ export function evaluatePolicy(
       `运行 \`node scripts/autodl-safe.mjs ${cmdParts.join(" ")} --help\` 查看用法。`,
       { code: "USAGE", exitCode: EXIT_CODE.USAGE },
     );
+  }
+
+  if (commandKey === "retry-create") {
+    return evaluateRetryCreatePlan({
+      globalParsed,
+      subParsed,
+      wantsJson,
+      policy,
+      pathCtx: { home, cwd, skillRoot },
+    });
   }
 
   if (schema.firstPosIsId && positionals.length > 0) {

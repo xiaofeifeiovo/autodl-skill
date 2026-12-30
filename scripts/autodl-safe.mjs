@@ -31,6 +31,7 @@ import {
   PolicyError,
   policyFilePath,
 } from "./lib/policy.mjs";
+import { emitRetryResult, printRetryCreateHelp, runRetryCreate } from "./lib/retry.mjs";
 import { spawnForwardedChildDetailed } from "./lib/runner.mjs";
 
 const PKG = JSON.parse(readFileSync(join(SKILL_ROOT, "package.json"), "utf8"));
@@ -72,12 +73,14 @@ function printHelp() {
       "用法：",
       "  node scripts/autodl-safe.mjs <command> [options]",
       "",
-      "本地管理命令（由人工在终端运行）：",
+      "本地管理与增强命令（auth 须由人工在终端运行）：",
       "  doctor [--json]                  检查 Node、锁定上游 CLI (0.3.1)、Token 状态与安全策略",
       "  policy [--json]                  查看当前生效的安全护栏上限",
       "  auth set [--stdin] [--file]      安全保存 AutoDL Token（macOS 默认存 Keychain）",
       "  auth status [--json]             查看 Token 配置状态（不输出明文）",
       "  auth clear [--json]              清除本地保存的 Token",
+      "  retry-create (--gpu <spec> | --gpu-candidates <csv>) [options] --confirm-billing [--json]",
+      "                                   有上限轮询抢卡（仅对 NO_STOCK 重试；默认 15s/10m，硬限 10s–30m，中断自动清理）",
       "",
       "允许转发给 AutoDL-cli 的命令（推荐加 --json）：",
       "  只读：account / whoami / ls / info / stock / gpus / regions / images / guard list / files ls / queue ls",
@@ -434,6 +437,11 @@ async function main() {
     const policy = loadPolicy();
     const decision = evaluatePolicy(argv, policy);
 
+    if (decision.commandKey === "retry-create" && decision.isHelp) {
+      printRetryCreateHelp();
+      return;
+    }
+
     const upstream = locateUpstreamCli();
     if (!upstream.found) {
       throw new PolicyError(upstream.error, `在 ${SKILL_ROOT} 运行 \`npm ci\` 后重试。`, {
@@ -456,6 +464,18 @@ async function main() {
     }
 
     const childEnv = buildChildEnv(process.env, { token, policy });
+
+    if (decision.commandKey === "retry-create") {
+      const retryResult = await runRetryCreate(decision.retryPlan, {
+        upstream,
+        childEnv,
+        policy,
+      });
+      emitRetryResult(decision.wantsJson, retryResult);
+      process.exitCode = retryResult.exitCode;
+      return;
+    }
+
     const runResult = await spawnForwardedChildDetailed(
       upstream.command,
       [...upstream.prefixArgs, ...decision.forwardArgs],

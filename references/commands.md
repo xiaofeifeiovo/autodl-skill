@@ -11,6 +11,7 @@
 | `auth status --json` | 检查是否已配置 Token 及来源（只显示脱敏预览 `abcd…wxyz`） |
 | `auth set` | **仅由人类在本地终端运行**：无回显输入 Token 并存入 macOS Keychain（或 `--file` 存原子 `0600` 文件；macOS 下若 Keychain 已有条目会提示 `shadowedByKeychain: true`） |
 | `auth clear` | **仅由人类在本地终端运行**：清除由 `autodl-safe` 保存的 Token |
+| `retry-create` | **内置有上限轮询抢卡**（见下方详表）：仅对精确 `NO_STOCK`（退出码 `6`）自动重试，默认间隔 `15s`（硬限 `10s–5m`，带 ±20% 抖动）、总上限 `10m`（硬限 `10s–30m`），支持 `--gpu` 或 `--gpu-candidates`（最多 7 个），启动前逐候选校验策略，非 `NO_STOCK` 错误立即中止防重复开卡，中断时若已建卡自动调用 `stop` 清理 |
 
 ## 2. 允许转发的上游命令
 
@@ -35,6 +36,7 @@
 | 命令 | 常用参数 | 护栏行为 |
 |---|---|---|
 | `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--cuda <v>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] [--wait] [--no-stock-check] --confirm-billing` | 须先获用户确认并传 `--confirm-billing`；自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5`（注：`maxGpus`/`allowedGpus` 仅作用于新创建实例） |
+| `retry-create`（内置） | `(--gpu <spec> \| --gpu-candidates <a,b,c>) [--interval 15s] [--max-wait 10m] [--num 1] [--image <uuid>] [--cuda <v>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] [--start-command <cmd>] [--min-balance 5] [--wait] [--no-stock-check] --confirm-billing` | `--gpu` 与 `--gpu-candidates` 必须二选一（CSV 去重最多 7 个、拒绝空段）；`--interval` 默认 `15s`、硬限 `10s–5m`（±20% 随机抖动）；`--max-wait` 默认 `10m`、硬限 `10s–30m`（仅计抢卡阶段，`--wait` 另计独立 `10m` 开机超时）；启动前对**每个候选 GPU** 执行完整 `create` 策略校验；**仅在退出码 `6` 且 `error.code === "NO_STOCK"` 时重试**，任何其他错误（如 `TIMEOUT`/`NETWORK`/`API_ERROR`）立即中止并提示运行 `ls --json` 防重复开卡；收到 `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` 或管道断开时立即中止，若在途建卡已返回 `uuid` 或已进入 `--wait` 则自动执行 `stop <uuid>` 并核验状态 |
 | `start <id>` | `[--ttl 2h] [--start-command <cmd>] [--wait] --confirm-billing` | 须传 `--confirm-billing`；自动补 `--ttl` 并限制不超过 `maxTtl`（上游开机不检查余额）；**注意检查返回的 `inInstanceTimer` 是否为 `true`** |
 | `stop <id>` | `--json` | 发起关机（**不可仅凭 `stopped: true` 结束，必须接着运行 `ls --json` 验证 `status === "shutdown"`**） |
 | `rm <id>` / `release <id>` | `--confirm-downloaded --confirm-no-reuse --yes --json` | **有条件释放（不可逆）**：须先 `stop` 并通过 `ls --json` 确认 `status === "shutdown"`；强制要求三个确认参数，禁用 `--force`（也可在 `policy.json` 设 `allowRelease: false` 彻底关闭） |
@@ -101,7 +103,7 @@
 | `3` | `AUTH_MISSING` / `AUTH_INVALID` | Token 未配置、失效或账号未实名认证 |
 | `4` | `NOT_FOUND` | 实例或资源不存在 |
 | `5` | `INSUFFICIENT_BALANCE` / `GUARD_BLOCKED` | 余额低于阈值或被 `autodl-safe` 安全护栏拦截（注意 `exec`/`run`/`deploy` 也可能透传远端退出码 `5`） |
-| `6` | `NO_STOCK` | GPU 无库存（换规格或去掉 `--region` 重试，换规格前须经用户确认） |
+| `6` | `NO_STOCK` | GPU 无库存（先去 `--region` 重试或查可复用实例；经用户确认后可换相近规格或用 `retry-create` 有上限轮询） |
 | `7` | `TIMEOUT` | 等待开机或命令执行超时（须立即 `ls --json` 核查是否残留运行中实例） |
 | `8` | `SSH_FAILED` | SSH/SFTP 连接失败 |
 | `128+N`（如 `130`/`143`） | `INTERRUPTED` | 计费命令被信号终止（如 `130` = `SIGINT`、`143` = `SIGTERM`）；实例可能仍在运行计费，**须立即运行 `ls --json` 并 `stop <id>`** |

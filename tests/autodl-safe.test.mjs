@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   linkSync,
@@ -46,9 +47,16 @@ import {
   OFFICIAL_BASE_URL,
   PolicyError,
 } from "../scripts/lib/policy.mjs";
+import {
+  computeJitteredIntervalMs,
+  emitRetryResult,
+  NON_NO_STOCK_HINT,
+  runRetryCreate,
+} from "../scripts/lib/retry.mjs";
 
 const CLI_PATH = join(SKILL_ROOT, "scripts", "autodl-safe.mjs");
 const RUNNER_PATH = join(SKILL_ROOT, "scripts", "lib", "runner.mjs");
+const RETRY_PATH = join(SKILL_ROOT, "scripts", "lib", "retry.mjs");
 const BUNDLED_UPSTREAM_CLI = join(
   SKILL_ROOT,
   "node_modules",
@@ -1732,5 +1740,1153 @@ test("7. install-skill.sh protects foreign symlinks unless --force and docs have
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
     rmSync(otherRepo, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 8. `retry-create` Schema, Commander Differential, Retry Loop, Wait & Cleanup
+// ============================================================================
+
+function makeSilentStream() {
+  const emitter = new EventEmitter();
+  emitter.chunks = [];
+  emitter.destroyed = false;
+  emitter.writableEnded = false;
+  emitter.write = (chunk) => {
+    emitter.chunks.push(String(chunk));
+    return true;
+  };
+  return emitter;
+}
+
+function makeNoStockRes(gpu = "4090D") {
+  return {
+    exitCode: EXIT_CODE.NO_STOCK,
+    stdout: JSON.stringify({
+      ok: false,
+      error: { code: "NO_STOCK", message: `${gpu} 暂无余量`, hint: "请稍后重试" },
+    }),
+    stderr: "",
+    signal: null,
+  };
+}
+
+function makeCreateSuccessRes(uuid, gpuSpec = "4090D", extra = {}) {
+  return {
+    exitCode: EXIT_CODE.OK,
+    stdout: JSON.stringify({
+      ok: true,
+      data: {
+        uuid,
+        gpuSpec,
+        gpuNum: 1,
+        imageUuid: "base-image-l2t43iu6uk",
+        cudaFrom: 118,
+        regions: [],
+        ttlSeconds: 7200,
+        status: "creating",
+        ...extra,
+      },
+    }),
+    stderr: "",
+    signal: null,
+  };
+}
+
+function makeLsRes(instances) {
+  return {
+    exitCode: EXIT_CODE.OK,
+    stdout: JSON.stringify({ ok: true, data: instances }),
+    stderr: "",
+    signal: null,
+  };
+}
+
+function makeStopRes(uuid, { stopped = true, status = "shutdown", exitCode = 0 } = {}) {
+  return {
+    exitCode,
+    stdout: JSON.stringify({ ok: true, data: { uuid, stopped, status } }),
+    stderr: "",
+    signal: null,
+  };
+}
+
+test("8A. retry-create enforces strict schema, bounds, up-front policy on all candidates, pure help, and Commander v14 parity", () => {
+  // 8A-1. Hard bounds & GUARD_BLOCKED (exit 5)
+  const guardBlockedCases = [
+    ["retry-create", "--gpu", "4090D", "--interval", "5s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--interval", "9s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--interval", "6m", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--interval", "301s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "5s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "9s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "31m", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "1801s", "--confirm-billing"],
+    // Missing --confirm-billing
+    ["retry-create", "--gpu", "4090D"],
+    ["retry-create", "--gpu-candidates", "4090D,4090"],
+    // Policy limits violated
+    ["retry-create", "--gpu", "4090D", "--ttl", "8h", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--num", "2", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--disk", "200", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--min-balance", "1", "--confirm-billing"],
+    // Blocked global flags, unknown/duplicate/bundled/dash-prefixed/mixed-help
+    ["retry-create", "--gpu", "4090D", "--token", "secret", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--base-url", "https://evil.example", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--no-sweep", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--unknown-flag", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--gpu", "4090", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--interval", "15s", "--interval", "20s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "10m", "--max-wait", "5m", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--confirm-billing", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "-vh", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--name", "--ttl=24h", "--confirm-billing"],
+    ["retry-create", "--gpu-candidates", "4090D,-bad", "--confirm-billing"],
+    ["retry-create", "--help", "--json"],
+    ["retry-create", "--gpu", "4090D", "--help"],
+    ["--token", "secret", "retry-create", "--help"],
+    ["retry-create", "--help", "--"],
+  ];
+
+  for (const args of guardBlockedCases) {
+    assert.throws(
+      () => evaluatePolicy(args, DEFAULT_POLICY),
+      (err) => err instanceof PolicyError && err.exitCode === EXIT_CODE.GUARD_BLOCKED,
+      `Expected GUARD_BLOCKED (5) for ${JSON.stringify(args)}`,
+    );
+  }
+
+  // 8A-2. Usage errors (exit 2): GPU XOR, empty CSV segments, >7 candidates, positional args, bad duration
+  const usageErrorCases = [
+    ["retry-create", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--gpu-candidates", "4090D,4090", "--confirm-billing"],
+    ["retry-create", "--gpu-candidates", "4090,,3090", "--confirm-billing"],
+    ["retry-create", "--gpu-candidates", ",4090", "--confirm-billing"],
+    ["retry-create", "--gpu-candidates", "4090,", "--confirm-billing"],
+    ["retry-create", "--gpu-candidates", "4090, ,3090", "--confirm-billing"],
+    [
+      "retry-create",
+      "--gpu-candidates",
+      "4090D,4090,3090,4080,5090,pro6000,h800,extra",
+      "--confirm-billing",
+    ],
+    ["retry-create", "--gpu", "4090D", "--confirm-billing", "extra-positional"],
+    ["retry-create", "--gpu", "4090D", "--interval", "notaduration", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--max-wait", "0s", "--confirm-billing"],
+    ["retry-create", "--gpu", "4090D", "--confirm-billing", "--"],
+  ];
+
+  for (const args of usageErrorCases) {
+    assert.throws(
+      () => evaluatePolicy(args, DEFAULT_POLICY),
+      (err) => err instanceof PolicyError && err.exitCode === EXIT_CODE.USAGE,
+      `Expected USAGE (2) for ${JSON.stringify(args)}`,
+    );
+  }
+
+  // 8A-3. Up-front `policy.allowedGpus` validation catches disallowed candidate BEFORE any attempt!
+  const restrictedPolicy = { ...DEFAULT_POLICY, allowedGpus: ["4090d", "4090"] };
+  assert.throws(
+    () =>
+      evaluatePolicy(
+        ["retry-create", "--gpu-candidates", "4090D,4090,3090", "--confirm-billing"],
+        restrictedPolicy,
+      ),
+    (err) => err instanceof PolicyError && err.exitCode === EXIT_CODE.GUARD_BLOCKED,
+  );
+
+  // 8A-4. Boundary durations (10s / 5m / 30m) and deduplication preserving order
+  const boundaryDecision = evaluatePolicy(
+    [
+      "--lang",
+      "en",
+      "retry-create",
+      "--gpu-candidates",
+      " 4090D , 4090 , 4090d , 3090 ",
+      "--interval",
+      "10s",
+      "--max-wait",
+      "30m",
+      "--region",
+      "westDC3",
+      "--region=beijingDC2",
+      "--disk",
+      "50",
+      "--cuda",
+      "12.1",
+      "--name",
+      "train-job",
+      "--start-command",
+      "export FOO=1 && echo ok",
+      "--no-stock-check",
+      "--wait",
+      "--confirm-billing",
+      "--json",
+    ],
+    DEFAULT_POLICY,
+  );
+  assert.equal(boundaryDecision.commandKey, "retry-create");
+  assert.equal(boundaryDecision.builtin, true);
+  assert.equal(boundaryDecision.isHelp, false);
+  assert.equal(boundaryDecision.requiresToken, true);
+  assert.equal(boundaryDecision.wantsJson, true);
+  assert.equal(boundaryDecision.retryPlan.wait, true);
+  assert.equal(boundaryDecision.retryPlan.intervalMs, 10_000);
+  assert.equal(boundaryDecision.retryPlan.maxWaitMs, 1_800_000);
+  assert.deepEqual(
+    boundaryDecision.retryPlan.candidates.map((c) => c.gpu),
+    ["4090D", "4090", "3090"],
+  );
+
+  // Exact ceiling --interval 5m and exact floor --max-wait 10s also accepted.
+  const ceilingDecision = evaluatePolicy(
+    ["retry-create", "--gpu", "4090D", "--interval", "5m", "--max-wait", "10s", "--confirm-billing"],
+    DEFAULT_POLICY,
+  );
+  assert.equal(ceilingDecision.retryPlan.intervalMs, 300_000);
+  assert.equal(ceilingDecision.retryPlan.maxWaitMs, 10_000);
+
+  // 8A-5. Differential check: reconstructed per-candidate `create` forwardArgs parse 1-to-1
+  // with REAL bundled Commander v14 (with --json ALWAYS present and --wait ALWAYS omitted).
+  const parsedCandidates = parseWithRealUpstreamCommander(
+    boundaryDecision.retryPlan.candidates.map((c) => c.forwardArgs),
+  );
+  const expectedGpus = ["4090D", "4090", "3090"];
+  for (let i = 0; i < expectedGpus.length; i++) {
+    const parsed = parsedCandidates[i];
+    assert.equal(parsed.ok, true, JSON.stringify(parsed));
+    assert.equal(parsed.captured.cmdName, "create");
+    assert.equal(parsed.captured.rootOpts.json, true);
+    assert.equal(parsed.captured.rootOpts.lang, "en");
+    assert.equal(parsed.captured.rootOpts.token, undefined);
+    assert.equal(parsed.captured.rootOpts.baseUrl, undefined);
+    assert.equal(parsed.captured.opts.gpu, expectedGpus[i]);
+    assert.equal(parsed.captured.opts.wait, false);
+    assert.equal(parsed.captured.opts.stockCheck, false);
+    assert.equal(parsed.captured.opts.ttl, "2h");
+    assert.equal(parsed.captured.opts.minBalance, "5");
+    assert.equal(parsed.captured.opts.disk, "50");
+    assert.equal(parsed.captured.opts.cuda, "12.1");
+    assert.equal(parsed.captured.opts.name, "train-job");
+    assert.equal(parsed.captured.opts.startCommand, "export FOO=1 && echo ok");
+    assert.deepEqual(parsed.captured.opts.region, ["westDC3", "beijingDC2"]);
+    assert.deepEqual(parsed.captured.args, []);
+  }
+
+  // 8A-6. Pure `retry-create --help` / `-h` requires no token and CLI exits 0 cleanly.
+  const helpDecision = evaluatePolicy(["retry-create", "--help"], DEFAULT_POLICY);
+  assert.equal(helpDecision.isHelp, true);
+  assert.equal(helpDecision.requiresToken, false);
+  assert.equal(evaluatePolicy(["retry-create", "-h"], DEFAULT_POLICY).isHelp, true);
+
+  const cliHelp = spawnSync(process.execPath, [CLI_PATH, "retry-create", "--help"], {
+    encoding: "utf8",
+  });
+  assert.equal(cliHelp.status, 0, cliHelp.stderr);
+  assert.match(cliHelp.stdout, /retry-create/);
+  assert.match(cliHelp.stdout, /--gpu-candidates/);
+  assert.match(cliHelp.stdout, /NO_STOCK/);
+
+  // CLI policy rejections exit with exact codes & JSON envelopes without touching token/network.
+  const cliBadInterval = spawnSync(
+    process.execPath,
+    [CLI_PATH, "retry-create", "--gpu", "4090D", "--interval", "5s", "--confirm-billing", "--json"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cliBadInterval.status, EXIT_CODE.GUARD_BLOCKED);
+  assert.equal(JSON.parse(cliBadInterval.stdout).error.code, "GUARD_BLOCKED");
+
+  const cliBadMaxWait = spawnSync(
+    process.execPath,
+    [CLI_PATH, "retry-create", "--gpu", "4090D", "--max-wait", "31m", "--confirm-billing", "--json"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cliBadMaxWait.status, EXIT_CODE.GUARD_BLOCKED);
+  assert.equal(JSON.parse(cliBadMaxWait.stdout).error.code, "GUARD_BLOCKED");
+
+  const cliMissingGpu = spawnSync(
+    process.execPath,
+    [CLI_PATH, "retry-create", "--confirm-billing", "--json"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cliMissingGpu.status, EXIT_CODE.USAGE);
+  assert.equal(JSON.parse(cliMissingGpu.stdout).error.code, "USAGE");
+});
+
+test("8B. Retry loop handles single-GPU jittered backoff, multi-candidate rounds, and --max-wait exhaustion", async () => {
+  // Verify jitter bounds directly at 0, 0.5, 1.0
+  assert.equal(computeJitteredIntervalMs(15_000, () => 0), 12_000);
+  assert.equal(computeJitteredIntervalMs(15_000, () => 0.5), 15_000);
+  assert.equal(computeJitteredIntervalMs(15_000, () => 1), 18_000);
+
+  // 8B-1. Single GPU: NO_STOCK -> NO_STOCK -> Success
+  {
+    const decision = evaluatePolicy(
+      ["retry-create", "--gpu", "4090D", "--interval", "15s", "--max-wait", "2m", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    let clock = 1_000_000;
+    const sleeps = [];
+    const calls = [];
+    const randSeq = [0.25, 0.9]; // 0.9x = 13500ms, 1.16x = 17400ms
+    let randIdx = 0;
+    const stdout = makeSilentStream();
+    const stderr = makeSilentStream();
+
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      random: () => randSeq[randIdx++] ?? 0.5,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        calls.push(args);
+        clock += 500;
+        if (calls.length < 3) return makeNoStockRes("4090D");
+        return makeCreateSuccessRes("pro-win-1", "4090D");
+      },
+      stdout,
+      stderr,
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.exitCode, EXIT_CODE.OK);
+    assert.equal(calls.length, 3);
+    assert.equal(sleeps.length, 2);
+    for (const s of sleeps) {
+      assert.ok(s >= 12_000 && s <= 18_000, `Jittered sleep ${s}ms out of [12000, 18000]`);
+    }
+    assert.deepEqual(sleeps, [13_500, 17_400]);
+    assert.equal(result.data.uuid, "pro-win-1");
+    assert.equal(result.data.status, "creating");
+    assert.deepEqual(result.data.retry, {
+      attempts: 3,
+      elapsedMs: 13_500 + 17_400 + 1_500,
+      candidates: ["4090D"],
+      selectedGpu: "4090D",
+    });
+    // Wrapper stdout stays untouched during attempts (only progress on stderr).
+    assert.deepEqual(stdout.chunks, []);
+    assert.ok(stderr.chunks.length > 0);
+  }
+
+  // 8B-2. Multi-candidate round 1 fallback: 4090D (NO_STOCK) -> 4090 (Success); 3090 never attempted!
+  {
+    const decision = evaluatePolicy(
+      ["retry-create", "--gpu-candidates", "4090D,4090,3090", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    let clock = 0;
+    const sleeps = [];
+    const seenGpus = [];
+
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        const gpuArg = args.find((a) => a.startsWith("--gpu="))?.slice(6);
+        seenGpus.push(gpuArg);
+        clock += 200;
+        if (gpuArg === "4090D") return makeNoStockRes("4090D");
+        return makeCreateSuccessRes("pro-win-4090", "v-48g");
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(seenGpus, ["4090D", "4090"]);
+    assert.deepEqual(sleeps, [1_000]); // polite 1s gap between candidates
+    assert.equal(result.data.uuid, "pro-win-4090");
+    assert.equal(result.data.retry.selectedGpu, "4090");
+    assert.equal(result.data.retry.attempts, 2);
+  }
+
+  // 8B-3. Multi-candidate round 2 fallback: succeeds on 3090 in round 2
+  {
+    const decision = evaluatePolicy(
+      ["retry-create", "--gpu-candidates", "4090D,4090,3090", "--interval", "15s", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    let clock = 0;
+    const sleeps = [];
+    const seenGpus = [];
+
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      random: () => 0.5, // exact 15_000ms
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        const gpuArg = args.find((a) => a.startsWith("--gpu="))?.slice(6);
+        seenGpus.push(gpuArg);
+        clock += 100;
+        if (seenGpus.length === 6) return makeCreateSuccessRes("pro-win-3090", "v-48g-350w");
+        return makeNoStockRes(gpuArg);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(seenGpus, ["4090D", "4090", "3090", "4090D", "4090", "3090"]);
+    assert.deepEqual(sleeps, [1_000, 1_000, 15_000, 1_000, 1_000]);
+    assert.equal(result.data.retry.selectedGpu, "3090");
+    assert.equal(result.data.retry.attempts, 6);
+  }
+
+  // 8B-4. --max-wait expiration exits with code 6 (NO_STOCK) and never sleeps past deadline
+  {
+    const decision = evaluatePolicy(
+      [
+        "retry-create",
+        "--gpu-candidates",
+        "4090D,4090",
+        "--interval",
+        "15s",
+        "--max-wait",
+        "25s",
+        "--confirm-billing",
+        "--json",
+      ],
+      DEFAULT_POLICY,
+    );
+    let clock = 0;
+    const sleeps = [];
+
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      random: () => 0.5, // 15_000ms
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        const gpuArg = args.find((a) => a.startsWith("--gpu="))?.slice(6);
+        clock += 500;
+        return makeNoStockRes(gpuArg);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_CODE.NO_STOCK);
+    assert.equal(result.error.code, "NO_STOCK");
+    assert.equal(result.error.details.attempts, 4); // 2 rounds of 2 candidates
+    assert.deepEqual(result.error.details.triedGpus, ["4090D", "4090"]);
+    assert.ok(result.error.details.elapsedMs <= 25_000);
+    assert.match(result.error.hint, /ls --json/);
+  }
+});
+
+test("8C. Non-idempotency safety: ANY non-NO_STOCK error aborts immediately with ls --json hint", async () => {
+  const fatalCases = [
+    {
+      name: "TIMEOUT",
+      res: {
+        exitCode: EXIT_CODE.TIMEOUT,
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: "TIMEOUT", message: "请求超时", hint: "检查网络" },
+        }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "TIMEOUT",
+      expectedExit: EXIT_CODE.TIMEOUT,
+    },
+    {
+      name: "NETWORK",
+      res: {
+        exitCode: EXIT_CODE.GENERIC,
+        stdout: JSON.stringify({ ok: false, error: { code: "NETWORK", message: "连接断开" } }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "NETWORK",
+      expectedExit: EXIT_CODE.GENERIC,
+    },
+    {
+      name: "API_ERROR",
+      res: {
+        exitCode: EXIT_CODE.GENERIC,
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: "API_ERROR", message: "服务端 500", requestId: "req-42" },
+        }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "API_ERROR",
+      expectedExit: EXIT_CODE.GENERIC,
+    },
+    {
+      name: "AUTH_INVALID",
+      res: {
+        exitCode: EXIT_CODE.AUTH,
+        stdout: JSON.stringify({ ok: false, error: { code: "AUTH_INVALID", message: "Token 失效" } }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "AUTH_INVALID",
+      expectedExit: EXIT_CODE.AUTH,
+    },
+    {
+      name: "INSUFFICIENT_BALANCE",
+      res: {
+        exitCode: EXIT_CODE.GUARD_BLOCKED,
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: "INSUFFICIENT_BALANCE", message: "余额不足" },
+        }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "INSUFFICIENT_BALANCE",
+      expectedExit: EXIT_CODE.GUARD_BLOCKED,
+    },
+    {
+      name: "GUARD_BLOCKED",
+      res: {
+        exitCode: EXIT_CODE.GUARD_BLOCKED,
+        stdout: JSON.stringify({ ok: false, error: { code: "GUARD_BLOCKED", message: "被拦截" } }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "GUARD_BLOCKED",
+      expectedExit: EXIT_CODE.GUARD_BLOCKED,
+    },
+    {
+      name: "malformed stdout",
+      res: { exitCode: EXIT_CODE.NO_STOCK, stdout: "{not valid json", stderr: "", signal: null },
+      expectedCode: "GENERIC",
+      expectedExit: EXIT_CODE.GENERIC,
+    },
+    {
+      name: "inconsistent exitCode with NO_STOCK code",
+      res: {
+        exitCode: 1,
+        stdout: JSON.stringify({ ok: false, error: { code: "NO_STOCK", message: "bad exit" } }),
+        stderr: "",
+        signal: null,
+      },
+      expectedCode: "NO_STOCK",
+      expectedExit: 1,
+    },
+    {
+      name: "child killed by signal",
+      res: { exitCode: 137, stdout: "", stderr: "", signal: "SIGKILL" },
+      expectedCode: "GENERIC",
+      expectedExit: EXIT_CODE.GENERIC,
+    },
+    {
+      name: "exit 0 missing uuid",
+      res: { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: "", signal: null },
+      expectedCode: "GENERIC",
+      expectedExit: EXIT_CODE.GENERIC,
+    },
+  ];
+
+  const decision = evaluatePolicy(
+    ["retry-create", "--gpu", "4090D", "--interval", "15s", "--max-wait", "5m", "--confirm-billing", "--json"],
+    DEFAULT_POLICY,
+  );
+
+  for (const tc of fatalCases) {
+    let clock = 0;
+    let attemptCount = 0;
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      random: () => 0.5,
+      sleep: async (ms) => {
+        clock += ms;
+        return true;
+      },
+      runCommand: async () => {
+        attemptCount++;
+        clock += 200;
+        if (attemptCount === 1) return makeNoStockRes("4090D");
+        return tc.res;
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(attemptCount, 2, `${tc.name}: MUST stop immediately after non-NO_STOCK error`);
+    assert.equal(result.ok, false, `${tc.name}: must fail`);
+    assert.equal(result.error.code, tc.expectedCode, `${tc.name}: error code mismatch`);
+    assert.equal(result.exitCode, tc.expectedExit, `${tc.name}: exit code mismatch`);
+    assert.ok(
+      result.error.hint.includes(NON_NO_STOCK_HINT),
+      `${tc.name}: missing non-idempotency ls --json hint`,
+    );
+  }
+});
+
+test("8D. Post-create --wait polls ls --json until running, fails on terminal status or timeout", async () => {
+  const decision = evaluatePolicy(
+    ["retry-create", "--gpu", "4090D", "--wait", "--confirm-billing", "--json"],
+    DEFAULT_POLICY,
+  );
+
+  // 8D-1. creating -> starting -> running -> succeeds!
+  {
+    let clock = 0;
+    let lsCalls = 0;
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      waitPollMs: 5_000,
+      waitTimeoutMs: 60_000,
+      sleep: async (ms) => {
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        clock += 200;
+        if (args.includes("create")) return makeCreateSuccessRes("pro-boot-1", "4090D");
+        assert.ok(args.includes("ls") && args.includes("--json"));
+        lsCalls++;
+        const status = lsCalls === 1 ? "creating" : lsCalls === 2 ? "starting" : "running";
+        return makeLsRes([{ uuid: "pro-boot-1", status }]);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.exitCode, EXIT_CODE.OK);
+    assert.equal(result.data.uuid, "pro-boot-1");
+    assert.equal(result.data.status, "running");
+    assert.equal(lsCalls, 3);
+  }
+
+  // 8D-2. Terminal failure statuses ("failed" and "released") stop immediately with uuid included
+  for (const terminalStatus of ["failed", "released"]) {
+    let clock = 0;
+    let lsCalls = 0;
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      waitPollMs: 5_000,
+      waitTimeoutMs: 60_000,
+      sleep: async (ms) => {
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        clock += 100;
+        if (args.includes("create")) return makeCreateSuccessRes("pro-dead-1", "4090D");
+        lsCalls++;
+        return makeLsRes([{ uuid: "pro-dead-1", status: terminalStatus }]);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_CODE.GENERIC);
+    assert.equal(lsCalls, 1);
+    assert.equal(result.error.details.uuid, "pro-dead-1");
+    assert.equal(result.error.details.status, terminalStatus);
+    assert.match(result.error.message, /pro-dead-1/);
+  }
+
+  // 8D-3. Boot wait timeout returns TIMEOUT (7) with uuid included
+  {
+    let clock = 0;
+    const result = await runRetryCreate(decision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      now: () => clock,
+      waitPollMs: 5_000,
+      waitTimeoutMs: 12_000,
+      sleep: async (ms) => {
+        clock += ms;
+        return true;
+      },
+      runCommand: async (args) => {
+        clock += 500;
+        if (args.includes("create")) return makeCreateSuccessRes("pro-slow-1", "4090D");
+        return makeLsRes([{ uuid: "pro-slow-1", status: "creating" }]);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, EXIT_CODE.TIMEOUT);
+    assert.equal(result.error.code, "TIMEOUT");
+    assert.equal(result.error.details.uuid, "pro-slow-1");
+  }
+});
+
+test("8E. Abort & EPIPE handling: cancels sleep cleanly and auto-stops newly created instances on in-flight/wait abort", async () => {
+  const decisionNoWait = evaluatePolicy(
+    ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+    DEFAULT_POLICY,
+  );
+  const decisionWithWait = evaluatePolicy(
+    ["retry-create", "--gpu", "4090D", "--wait", "--confirm-billing", "--json"],
+    DEFAULT_POLICY,
+  );
+
+  // 8E-1. Abort during sleep exits immediately with INTERRUPTED (130) and 0 extra attempts
+  {
+    const ac = new AbortController();
+    let createCalls = 0;
+
+    const result = await runRetryCreate(decisionNoWait.retryPlan, {
+      policy: DEFAULT_POLICY,
+      runCommand: async () => {
+        createCalls++;
+        return makeNoStockRes("4090D");
+      },
+      sleep: async (_ms, signal) => {
+        ac.abort("SIGINT");
+        return !signal?.aborted;
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+      abortSignal: ac.signal,
+    });
+
+    assert.equal(createCalls, 1);
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 130);
+    assert.equal(result.error.code, "INTERRUPTED");
+    assert.equal(result.error.details.abortedAfterCreate, false);
+    assert.equal(result.error.details.attempts, 1);
+  }
+
+  // 8E-2. Abort while in-flight `create` returns a uuid -> immediately calls `stop <uuid>` + `ls --json`!
+  {
+    const ac = new AbortController();
+    const invoked = [];
+
+    const result = await runRetryCreate(decisionNoWait.retryPlan, {
+      policy: DEFAULT_POLICY,
+      cleanupPollMs: 1,
+      runCommand: async (args, ctx) => {
+        invoked.push({ phase: ctx.phase, args });
+        if (ctx.phase === "create") {
+          // Interrupt arrives while `create` HTTP request is in flight, then `create` returns a uuid!
+          ac.abort("SIGINT");
+          return makeCreateSuccessRes("pro-orphan-1", "4090D");
+        }
+        if (ctx.phase === "cleanup-stop") {
+          assert.ok(args.includes("stop") && args.includes("pro-orphan-1"));
+          return makeStopRes("pro-orphan-1", { stopped: true, status: "shutting_down" });
+        }
+        if (ctx.phase === "cleanup-ls") {
+          return makeLsRes([{ uuid: "pro-orphan-1", status: "shutdown" }]);
+        }
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+      abortSignal: ac.signal,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 130);
+    assert.equal(result.error.code, "INTERRUPTED");
+    assert.equal(result.error.details.abortedAfterCreate, true);
+    assert.equal(result.error.details.instanceUuid, "pro-orphan-1");
+    assert.deepEqual(result.error.details.cleanup, {
+      stopAttempted: true,
+      stopped: true,
+      status: "shutdown",
+    });
+    assert.deepEqual(
+      invoked.map((x) => x.phase),
+      ["create", "cleanup-stop", "cleanup-ls"],
+    );
+  }
+
+  // 8E-3. Abort during post-create `--wait` -> immediately calls `stop <uuid>` + `ls --json`!
+  {
+    const ac = new AbortController();
+    const invoked = [];
+
+    const result = await runRetryCreate(decisionWithWait.retryPlan, {
+      policy: DEFAULT_POLICY,
+      waitPollMs: 5_000,
+      cleanupPollMs: 1,
+      sleep: async (_ms, signal) => {
+        if (signal) {
+          ac.abort("SIGTERM");
+          return false;
+        }
+        return true;
+      },
+      runCommand: async (args, ctx) => {
+        invoked.push({ phase: ctx.phase, args });
+        if (ctx.phase === "create") return makeCreateSuccessRes("pro-wait-abort", "4090D");
+        if (ctx.phase === "wait") return makeLsRes([{ uuid: "pro-wait-abort", status: "creating" }]);
+        if (ctx.phase === "cleanup-stop") {
+          assert.ok(args.includes("stop") && args.includes("pro-wait-abort"));
+          return makeStopRes("pro-wait-abort", { stopped: true, status: "shutdown" });
+        }
+        if (ctx.phase === "cleanup-ls") {
+          return makeLsRes([{ uuid: "pro-wait-abort", status: "shutdown" }]);
+        }
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+      abortSignal: ac.signal,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 143);
+    assert.equal(result.error.code, "INTERRUPTED");
+    assert.equal(result.error.details.abortedAfterCreate, true);
+    assert.equal(result.error.details.instanceUuid, "pro-wait-abort");
+    assert.equal(result.error.details.cleanup.stopAttempted, true);
+    assert.equal(result.error.details.cleanup.stopped, true);
+    assert.equal(result.error.details.cleanup.status, "shutdown");
+    assert.deepEqual(
+      invoked.map((x) => x.phase),
+      ["create", "wait", "cleanup-stop", "cleanup-ls"],
+    );
+  }
+
+  // 8E-4. Broken pipe (EPIPE on stderr/stdout) aborts loop cleanly AND cleans up if instance created!
+  {
+    const stdout = makeSilentStream();
+    const stderr = makeSilentStream();
+    const invoked = [];
+
+    const result = await runRetryCreate(decisionNoWait.retryPlan, {
+      policy: DEFAULT_POLICY,
+      cleanupPollMs: 1,
+      runCommand: async (args, ctx) => {
+        invoked.push(ctx.phase);
+        if (ctx.phase === "create") {
+          // Simulate parent output pipe breaking mid-create!
+          stderr.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+          return makeCreateSuccessRes("pro-epipe-1", "4090D");
+        }
+        if (ctx.phase === "cleanup-stop") {
+          assert.ok(args.includes("pro-epipe-1"));
+          return makeStopRes("pro-epipe-1", { stopped: true, status: "shutdown" });
+        }
+        if (ctx.phase === "cleanup-ls") {
+          return makeLsRes([{ uuid: "pro-epipe-1", status: "shutdown" }]);
+        }
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout,
+      stderr,
+      installSignalHandlers: false,
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 143);
+    assert.equal(result.error.code, "INTERRUPTED");
+    assert.equal(result.error.details.signal, "EPIPE");
+    assert.equal(result.error.details.abortedAfterCreate, true);
+    assert.equal(result.error.details.instanceUuid, "pro-epipe-1");
+    assert.equal(result.error.details.cleanup.stopped, true);
+    assert.deepEqual(invoked, ["create", "cleanup-stop", "cleanup-ls"]);
+    // Emitting final result on dead stderr must not throw.
+    assert.doesNotThrow(() => emitRetryResult(false, result, { stdout, stderr }));
+  }
+});
+
+test("8F. Real POSIX subprocess signals (Ctrl-C group broadcast, SIGHUP) & real broken pipe cleanup", {
+  skip: process.platform === "win32",
+}, async () => {
+  const dir = makeTempDir("autodl-retry-proc-");
+  const fakeUpstream = join(dir, "fake-upstream.mjs");
+  const driverPath = join(dir, "retry-driver.mjs");
+
+  // Local offline fake upstream script implementing create / stop / ls with file-backed log.
+  writeFileSync(
+    fakeUpstream,
+    `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const mode = process.env.FAKE_MODE;
+const logPath = process.env.FAKE_LOG;
+const args = process.argv.slice(2);
+const cmd = args.find((a) => !a.startsWith("-"));
+appendFileSync(logPath, JSON.stringify({ cmd, args }) + "\\n");
+
+if (cmd === "create") {
+  if (mode === "inflight-create-then-uuid") {
+    writeFileSync(process.env.READY_FILE, "IN_FLIGHT");
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ ok: true, data: { uuid: "pro-real-sigint", gpuSpec: "4090D", status: "creating" } }) + "\\n");
+      process.exit(0);
+    }, 200);
+  } else if (mode === "always-nostock") {
+    writeFileSync(process.env.READY_FILE, "NO_STOCK_DONE");
+    process.stdout.write(JSON.stringify({ ok: false, error: { code: "NO_STOCK", message: "无余量" } }) + "\\n");
+    process.exit(6);
+  } else if (mode === "epipe-after-create") {
+    // Emit a brief wait, create instance, then wait so driver receives EPIPE while polling wait!
+    process.stdout.write(JSON.stringify({ ok: true, data: { uuid: "pro-real-epipe", gpuSpec: "4090D", status: "creating" } }) + "\\n");
+    process.exit(0);
+  } else if (mode === "hung-create") {
+    writeFileSync(process.env.READY_FILE, "HUNG");
+    // Simulate a stuck HTTP request that does not exit before grace window expires.
+    setInterval(() => {}, 1000);
+  }
+} else if (cmd === "stop") {
+  const uuid = args.at(-1);
+  process.stdout.write(JSON.stringify({ ok: true, data: { uuid, stopped: true, status: "shutdown" } }) + "\\n");
+  process.exit(0);
+} else if (cmd === "ls") {
+  const targetUuid = mode === "epipe-after-create" ? "pro-real-epipe" : "pro-real-sigint";
+  const alreadyStopped = readFileSync(logPath, "utf8").includes('"cmd":"stop"');
+  if (mode === "epipe-after-create" && !alreadyStopped) {
+    writeFileSync(process.env.READY_FILE, "WAITING");
+  }
+  const status = alreadyStopped ? "shutdown" : "creating";
+  process.stdout.write(JSON.stringify({ ok: true, data: [{ uuid: targetUuid, status }] }) + "\\n");
+  process.exit(0);
+}
+`,
+  );
+
+  writeFileSync(
+    driverPath,
+    `import { writeFileSync } from "node:fs";
+import { DEFAULT_POLICY, evaluatePolicy } from ${JSON.stringify(join(SKILL_ROOT, "scripts", "lib", "policy.mjs"))};
+import { emitRetryResult, runRetryCreate } from ${JSON.stringify(RETRY_PATH)};
+
+const cliArgs = JSON.parse(process.env.DRIVER_ARGS);
+const decision = evaluatePolicy(cliArgs, DEFAULT_POLICY);
+const result = await runRetryCreate(decision.retryPlan, {
+  upstream: { command: process.execPath, prefixArgs: [${JSON.stringify(fakeUpstream)}] },
+  childEnv: process.env,
+  policy: DEFAULT_POLICY,
+  waitPollMs: 40,
+  cleanupPollMs: 10,
+  inFlightGraceMs: Number(process.env.GRACE_MS ?? "5000"),
+});
+writeFileSync(process.env.RESULT_FILE, JSON.stringify(result));
+emitRetryResult(decision.wantsJson, result);
+process.exit(result.exitCode);
+`,
+  );
+
+  async function waitForFile(filePath, timeoutMs = 4000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      try {
+        return readFileSync(filePath, "utf8");
+      } catch {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    throw new Error(`Timed out waiting for ${filePath}`);
+  }
+
+  try {
+    // 8F-1. Group-broadcast SIGINT (Ctrl-C) mid-create: detached child finishes returning uuid,
+    // wrapper catches it in grace window, invokes `stop`, verifies `ls`, exits 130!
+    {
+      const logPath = join(dir, "log-sigint.jsonl");
+      const readyFile = join(dir, "ready-sigint");
+      const resultFile = join(dir, "result-sigint.json");
+      writeFileSync(logPath, "");
+
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          FAKE_MODE: "inflight-create-then-uuid",
+          FAKE_LOG: logPath,
+          READY_FILE: readyFile,
+          RESULT_FILE: resultFile,
+          DRIVER_ARGS: JSON.stringify([
+            "retry-create",
+            "--gpu",
+            "4090D",
+            "--confirm-billing",
+            "--json",
+          ]),
+        },
+      });
+
+      await waitForFile(readyFile);
+      process.kill(-proc.pid, "SIGINT");
+
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const result = JSON.parse(readFileSync(resultFile, "utf8"));
+      const logEntries = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+
+      assert.equal(exitCode, 130);
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, "INTERRUPTED");
+      assert.equal(result.error.details.abortedAfterCreate, true);
+      assert.equal(result.error.details.instanceUuid, "pro-real-sigint");
+      assert.equal(result.error.details.cleanup.stopAttempted, true);
+      assert.equal(result.error.details.cleanup.stopped, true);
+      assert.equal(result.error.details.cleanup.status, "shutdown");
+      assert.deepEqual(
+        logEntries.map((e) => e.cmd),
+        ["create", "stop", "ls"],
+      );
+    }
+
+    // 8F-2. SIGHUP while sleeping between retries exits 143 immediately with no orphan GPU.
+    {
+      const logPath = join(dir, "log-sighup.jsonl");
+      const readyFile = join(dir, "ready-sighup");
+      const resultFile = join(dir, "result-sighup.json");
+      writeFileSync(logPath, "");
+
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          FAKE_MODE: "always-nostock",
+          FAKE_LOG: logPath,
+          READY_FILE: readyFile,
+          RESULT_FILE: resultFile,
+          DRIVER_ARGS: JSON.stringify([
+            "retry-create",
+            "--gpu",
+            "4090D",
+            "--interval",
+            "30s",
+            "--confirm-billing",
+            "--json",
+          ]),
+        },
+      });
+
+      await waitForFile(readyFile);
+      await new Promise((r) => setTimeout(r, 80)); // let driver enter sleep
+      proc.kill("SIGHUP");
+
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const result = JSON.parse(readFileSync(resultFile, "utf8"));
+      assert.equal(exitCode, 143);
+      assert.equal(result.error.code, "INTERRUPTED");
+      assert.equal(result.error.details.signal, "SIGHUP");
+      assert.equal(result.error.details.abortedAfterCreate, false);
+      assert.equal(result.error.details.attempts, 1);
+    }
+
+    // 8F-3. Real broken pipe (`stdout`/`stderr` destroyed mid-wait) aborts cleanly with exit 143
+    // and auto-stops the newly created GPU without crashing on EPIPE!
+    {
+      const logPath = join(dir, "log-epipe.jsonl");
+      const readyFile = join(dir, "ready-epipe");
+      const resultFile = join(dir, "result-epipe.json");
+      writeFileSync(logPath, "");
+
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          FAKE_MODE: "epipe-after-create",
+          FAKE_LOG: logPath,
+          READY_FILE: readyFile,
+          RESULT_FILE: resultFile,
+          DRIVER_ARGS: JSON.stringify([
+            "retry-create",
+            "--gpu",
+            "4090D",
+            "--wait",
+            "--confirm-billing",
+            "--json",
+          ]),
+        },
+      });
+
+      await waitForFile(readyFile);
+      // Close parent pipes while driver is waiting, then send SIGTERM if OS doesn't emit close until next write;
+      // actually destroying both pipes while stderr/stdout are open tests broken-pipe survival directly!
+      proc.stdout.destroy();
+      proc.stderr.destroy();
+      // Give Node a moment to observe broken pipe; send SIGTERM as backup only if still alive after 300ms
+      // (actually we want to verify EPIPE directly — let's check if driver writes on wait poll!).
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const result = JSON.parse(readFileSync(resultFile, "utf8"));
+      assert.equal(exitCode, 143);
+      assert.equal(result.error.code, "INTERRUPTED");
+      assert.equal(result.error.details.abortedAfterCreate, true);
+      assert.equal(result.error.details.instanceUuid, "pro-real-epipe");
+      assert.equal(result.error.details.cleanup.stopAttempted, true);
+      assert.equal(result.error.details.cleanup.stopped, true);
+    }
+
+    // 8F-4. Hung in-flight `create` exceeding grace window is terminated and reports
+    // `inFlightUncertain: true` with an urgent `ls --json` hint.
+    {
+      const logPath = join(dir, "log-hung.jsonl");
+      const readyFile = join(dir, "ready-hung");
+      const resultFile = join(dir, "result-hung.json");
+      writeFileSync(logPath, "");
+
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          FAKE_MODE: "hung-create",
+          FAKE_LOG: logPath,
+          READY_FILE: readyFile,
+          RESULT_FILE: resultFile,
+          GRACE_MS: "120",
+          DRIVER_ARGS: JSON.stringify([
+            "retry-create",
+            "--gpu",
+            "4090D",
+            "--confirm-billing",
+            "--json",
+          ]),
+        },
+      });
+
+      await waitForFile(readyFile);
+      process.kill(-proc.pid, "SIGINT");
+
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const result = JSON.parse(readFileSync(resultFile, "utf8"));
+      assert.equal(exitCode, 130);
+      assert.equal(result.error.code, "INTERRUPTED");
+      assert.equal(result.error.details.abortedAfterCreate, false);
+      assert.equal(result.error.details.inFlightUncertain, true);
+      assert.match(result.error.hint, /ls --json/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

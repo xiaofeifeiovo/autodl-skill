@@ -159,7 +159,36 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" rm <id> \
   --confirm-downloaded --confirm-no-reuse --yes --json
 ```
 
-## 工作流 6：超时实例兜底清理
+## 工作流 6：云端无余量（`NO_STOCK`）→ 有上限自动轮询抢卡（`retry-create`）
+
+> 仅在去掉 `--region` 重试仍无余量、无可复用已关机实例、且**用户明确选择自动轮询或本轮已授权候选列表**后使用。
+
+```bash
+# 场景 A：单卡规格有上限轮询（默认 --interval 15s、--max-wait 10m；抢到后 --wait 等开机就绪）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" retry-create \
+  --gpu 4090D \
+  --interval 15s \
+  --max-wait 10m \
+  --ttl 2h \
+  --wait \
+  --confirm-billing \
+  --json
+
+# 场景 B：按优先级轮询多个已获授权的相近显存备选规格（同轮内按顺序尝试，满轮后带 ±20% 抖动退避）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" retry-create \
+  --gpu-candidates 4090D,4090,3090 \
+  --interval 20s \
+  --max-wait 10m \
+  --ttl 2h \
+  --wait \
+  --confirm-billing \
+  --json
+
+# 若 retry-create 因非 NO_STOCK 错误（如 TIMEOUT/NETWORK）或中断退出，务必立即核查是否有残留实例！
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
+```
+
+## 工作流 7：超时实例兜底清理
 
 ```bash
 # 查看本地台账记录
@@ -186,7 +215,11 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
    - **`result.skipped` 核验**：`queue` 会跳过远端符号链接并仍将任务标记为 `completed`，且 `queue add --wait` 输出不显示 `result.skipped`、`--checksum` 只校验实际传输的文件。释放实例前务必运行 `queue ls --json`：全新非 `--sync` 下载要求 `result.skipped` 为 `[]`；若使用了 `--sync` 或续传，`result.skipped` 也会包含未变更文件，须逐项确认无符号链接或异常跳过，并对照远端文件列表复核。
 4. **`NO_STOCK`（退出码 6）**：
    - `stock` 返回的是弹性部署库存，与 Pro 实例实际余量不严格一致；
-   - 解决：不要指定 `--region`，或经用户确认后切换同类显存 GPU（例如 `4090D` ↔ `4090` ↔ `3090` ↔ `4080`）。
+   - **标准处理顺序**：
+     1. 若传了 `--region`，先去掉 `--region` 同规格重试一次（不增加费用）；
+     2. 查 `ls --json` 看是否有显存足够的已关机实例可直接 `start` 复用；
+     3. 向用户说明当前无余量并给出选项：① 结合 `gpus --json` 选 2–3 个相近显存备选（严禁擅自升级更贵规格）；② 复用已有实例；③ 使用 `retry-create` 有上限轮询（默认 `15s` 间隔、`10m` 上限，硬限 `10s–30m`，支持 `--gpu` 或 `--gpu-candidates`）；④ 暂缓；
+     4. 注意非幂等保护：`retry-create` 只对精确 `NO_STOCK`（退出码 6）重试，遇 `TIMEOUT`/`NETWORK`/`API_ERROR` 等立即中止，此时或中断退出后**必须先运行 `ls --json`** 核查有无残留新实例。
 5. **`AUTH_INVALID`（退出码 3）**：
    - 可能是 Token 过期、重置，或 AutoDL 账号尚未完成实名认证（官方开放 API 要求先实名）；
    - 提示用户检查实名状态并在本地终端重新运行 `auth set`。
