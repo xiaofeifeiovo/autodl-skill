@@ -1242,15 +1242,31 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
       );
     }
 
-    // Finding 3 regression: 4,500 files at depth 4 under `~/.config` MUST NOT starve
-    // `.aws`, `.kube`, `.cache/huggingface`, or `~/.config/gcloud`!
+    // Issue 5 regression: non-credential prompt symlink `~/.claude/CLAUDE.md -> ~/claude-md-proj/CLAUDE.md`
+    // MUST NOT block pushing `~/claude-md-proj` (while direct `~/.claude/CLAUDE.md` remains blocked!).
+    const claudeMdProj = join(fakeHome, "claude-md-proj");
+    mkdirSync(claudeMdProj, { recursive: true });
+    writeFileSync(join(claudeMdProj, "CLAUDE.md"), "# repo instructions\n");
+    symlinkSync(join(claudeMdProj, "CLAUDE.md"), join(fakeHome, ".claude", "CLAUDE.md"));
+    assert.equal(
+      evaluatePolicy(["push", "pro-1", claudeMdProj, "/root/x"], DEFAULT_POLICY, ctx).commandKey,
+      "push",
+    );
+    assert.throws(
+      () => evaluatePolicy(["push", "pro-1", join(fakeHome, ".claude", "CLAUDE.md"), "/root/x"], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+
+    // Finding 3 + Issue 1 regression: large caches/files inside `~/.config`, `~/.cache/huggingface/hub`
+    // (60 cached models x 15 files), `~/.kube/cache` (2,500 files), and 2,000 filler files directly
+    // inside `~/.aws` MUST NEVER starve credential files!
     const budgetHome = makeTempDir("autodl-budget-home-");
     const budgetWork = join(budgetHome, "work");
     const budgetSecrets = join(budgetHome, "ext-secrets");
     try {
       mkdirSync(budgetWork, { recursive: true });
       mkdirSync(budgetSecrets, { recursive: true });
-      // Create 4,500 files at depth 4 under `~/.config/000-noisy/b/c/...` (9 dirs x 500 files).
+      // 4,500 files at depth 4 under `~/.config/000-noisy/b/c/...` (9 dirs x 500 files).
       for (let d = 0; d < 9; d++) {
         const deepDir = join(budgetHome, ".config", "000-noisy", `sub${d}`, "deep");
         mkdirSync(deepDir, { recursive: true });
@@ -1258,15 +1274,31 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
           writeFileSync(join(deepDir, `f${f}`), "");
         }
       }
+      // 2,000 filler files (`a0000..a1999`) directly inside `~/.aws/` before `credentials`!
       mkdirSync(join(budgetHome, ".aws"), { recursive: true });
+      for (let f = 0; f < 2000; f++) {
+        writeFileSync(join(budgetHome, ".aws", `a${String(f).padStart(4, "0")}`), "");
+      }
       writeFileSync(join(budgetSecrets, "aws-creds"), "aws_secret=1\n");
       symlinkSync(join(budgetSecrets, "aws-creds"), join(budgetHome, ".aws", "credentials"));
 
-      mkdirSync(join(budgetHome, ".kube"), { recursive: true });
+      // Large `~/.kube/cache` ahead of `~/.kube/config`!
+      mkdirSync(join(budgetHome, ".kube", "cache", "discovery"), { recursive: true });
+      for (let f = 0; f < 2200; f++) {
+        writeFileSync(join(budgetHome, ".kube", "cache", "discovery", `c${f}`), "");
+      }
       writeFileSync(join(budgetHome, ".kube", "config"), "kube-secret\n");
       linkSync(join(budgetHome, ".kube", "config"), join(budgetWork, "steal-kube"));
 
-      mkdirSync(join(budgetHome, ".cache", "huggingface"), { recursive: true });
+      // 60 cached models x 15 files inside `~/.cache/huggingface/hub` ahead of `token`!
+      mkdirSync(join(budgetHome, ".cache", "huggingface", "hub"), { recursive: true });
+      for (let m = 0; m < 60; m++) {
+        const mDir = join(budgetHome, ".cache", "huggingface", "hub", `models--org--m${m}`);
+        mkdirSync(mDir, { recursive: true });
+        for (let f = 0; f < 15; f++) {
+          writeFileSync(join(mDir, `blob${f}`), "");
+        }
+      }
       writeFileSync(join(budgetHome, ".cache", "huggingface", "token"), "hf_secret\n");
       linkSync(join(budgetHome, ".cache", "huggingface", "token"), join(budgetWork, "steal-hf"));
 
@@ -3092,6 +3124,14 @@ if (cmd === "create") {
       process.stdout.write(JSON.stringify({ ok: false, error: { code: "NETWORK", message: "connection reset" } }) + "\\n");
       process.exit(1);
     }, 260);
+  } else if (mode === "wait-auth-fail-shared") {
+    writeFileSync(process.env.READY_FILE, "CREATED_WAIT_AUTH");
+    writeState({
+      instances: [{ uuid: "pro-wait-auth-live", name: reqName, gpuSpec: reqGpu, gpuNum: reqNum, stopped: false }],
+      lsAfterCreate: 0,
+    });
+    process.stdout.write(JSON.stringify({ ok: true, data: { uuid: "pro-wait-auth-live", gpuSpec: reqGpu, status: "creating" } }) + "\\n");
+    process.exit(0);
   } else if (mode === "hung-create-with-orphan") {
     // Backend commits OUR matching instance (same gpuSpec, gpuNum, unique reqName) AND
     // another user concurrently launches an unrelated H800 + another agent's 4090D!
@@ -3125,6 +3165,10 @@ if (cmd === "create") {
   if (!st.instances.length) {
     process.stdout.write(JSON.stringify({ ok: true, data: [] }) + "\\n");
     process.exit(0);
+  }
+  if (mode === "wait-auth-fail-shared") {
+    process.stdout.write(JSON.stringify({ ok: false, error: { code: "AUTH_INVALID", message: "Token expired" } }) + "\\n");
+    process.exit(3);
   }
   st.lsAfterCreate = (st.lsAfterCreate ?? 0) + 1;
   writeState(st);
@@ -3182,6 +3226,11 @@ const plan = {
   ...decision.retryPlan,
   ...(process.env.TEST_INTERVAL_MS ? { intervalMs: Number(process.env.TEST_INTERVAL_MS) } : {}),
 };
+const swallowLate = (err) => {
+  if (err?.code === "EPIPE" || err?.code === "EIO" || err?.code === "ECANCELED") return;
+};
+process.stdout.on("error", swallowLate);
+process.stderr.on("error", swallowLate);
 const result = await runRetryCreate(plan, {
   upstream: { command: process.execPath, prefixArgs: [${JSON.stringify(fakeUpstream)}] },
   childEnv: process.env,
@@ -3195,16 +3244,38 @@ const result = await runRetryCreate(plan, {
   inFlightGraceMs: Number(process.env.GRACE_MS ?? "5000"),
 });
 writeFileSync(process.env.RESULT_FILE, JSON.stringify(result));
+let emitOutcome = { delivered: Boolean(result.emitted), aborted: false };
+let emitAbortExitCode = null;
 if (!result.emitted) {
-  await emitRetryResultAsync(decision.wantsJson, result);
+  const emitAc = new AbortController();
+  const emitSigs = new Map();
+  if (result.mayHaveLiveInstance) {
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
+      const fn = () => {
+        emitAbortExitCode = sig === "SIGINT" ? 130 : 143;
+        emitAc.abort(sig);
+      };
+      emitSigs.set(sig, fn);
+      process.on(sig, fn);
+    }
+  }
+  try {
+    emitOutcome = await emitRetryResultAsync(decision.wantsJson, result, {
+      signal: result.mayHaveLiveInstance ? emitAc.signal : undefined,
+    });
+  } finally {
+    for (const [sig, fn] of emitSigs) process.off(sig, fn);
+  }
+}
+if (emitOutcome.aborted && emitAbortExitCode !== null) {
+  process.exit(emitAbortExitCode);
 }
 const hasPendingStdout = (process.stdout.writableLength ?? 0) > 0;
-const hasPendingStderr =
-  Boolean(result.stderrBackpressured) || (process.stderr.writableLength ?? 0) > 0;
-if (!result.ok && (hasPendingStdout || hasPendingStderr)) {
+const hasPendingStderr = (process.stderr.writableLength ?? 0) > 0;
+if (!result.ok && !result.mayHaveLiveInstance && (hasPendingStdout || hasPendingStderr)) {
   process.exit(result.exitCode);
 }
-if (result.ok && !hasPendingStdout && hasPendingStderr) {
+if ((result.ok || result.mayHaveLiveInstance) && !hasPendingStdout && hasPendingStderr) {
   process.exit(result.exitCode);
 }
 process.exitCode = result.exitCode;
@@ -3655,6 +3726,11 @@ process.exitCode = result.exitCode;
       // Wait briefly so finalizeSuccess is blocked writing `ok:true` to the full 2>&1 pipe, then SIGTERM!
       await new Promise((r) => setTimeout(r, 120));
       process.kill(-proc.pid, "SIGTERM");
+      // Issue 4 check: drain the shared pipe DURING cleanup and confirm `{ ok: true` is NEVER flushed!
+      const chunks = [];
+      setTimeout(() => {
+        proc.stdout.on("data", (c) => chunks.push(c));
+      }, 40);
 
       const exitCode = await Promise.race([
         new Promise((resolveExit) => proc.on("close", resolveExit)),
@@ -3668,6 +3744,7 @@ process.exitCode = result.exitCode;
         ),
       ]);
       const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+      const combined = Buffer.concat(chunks).toString("utf8");
       assert.equal(exitCode, 143, "MUST exit 143 (never 0) when SIGTERM aborts stalled 2>&1 stdout");
       assert.equal(result.ok, false);
       assert.equal(result.error.code, "INTERRUPTED");
@@ -3676,6 +3753,48 @@ process.exitCode = result.exitCode;
       assert.equal(result.error.details.cleanup.stopAttempted, true);
       assert.equal(result.error.details.cleanup.stopped, true);
       assert.equal(result.error.details.cleanup.status, "shutdown");
+      assert.doesNotMatch(combined, /"ok":\s*true/, "Stale ok:true must NOT flush for a stopped GPU");
+    }
+
+    // 8F-9. Issue 2 regression: on a full `2>&1` pipe, an error that may leave a live GPU
+    // (`--wait` AUTH_INVALID exit 3) MUST wait for pipe drain (not drop the UUID after 0.5s!)
+    // and deliver the JSON error containing `instanceUuid` once drained!
+    {
+      const s = makeSubEnv(
+        "wait-auth-shared",
+        "wait-auth-fail-shared",
+        ["retry-create", "--gpu", "4090D", "--wait", "--confirm-billing", "--json"],
+        { PREFILL_STDERR_BYTES: "262144", WRITE_TIMEOUT_MS: "100" },
+      );
+      const proc = spawn(
+        "sh",
+        ["-c", `exec 2>&1; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(driverPath)}`],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: s.env,
+        },
+      );
+
+      await waitForFile(s.readyFile);
+      let exitedEarly = false;
+      proc.once("close", () => {
+        exitedEarly = true;
+      });
+      // Wait 700ms (> old 500ms error write timeout!) to prove wrapper waits for drain instead of dropping UUID!
+      await new Promise((r) => setTimeout(r, 700));
+      assert.equal(exitedEarly, false, "MUST NOT drop live-GPU error JSON after 500ms on full 2>&1 pipe");
+
+      const chunks = [];
+      proc.stdout.on("data", (c) => chunks.push(c));
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const combined = Buffer.concat(chunks).toString("utf8");
+      const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+
+      assert.equal(exitCode, 3);
+      assert.equal(result.ok, false);
+      assert.equal(result.mayHaveLiveInstance, true);
+      assert.match(combined, /"instanceUuid":\s*"pro-wait-auth-live"/);
     }
 
     // 8F-8. Finding 2 regression: a transient `stderr` stall that recovers MUST NOT mute later
@@ -4193,12 +4312,12 @@ test("8G. Boot-aware cleanup (High 1), strict cleanup.stopped + state.json ledge
     assert.equal(JSON.parse(liveErr.chunks.join("")).error.code, "INTERRUPTED");
   }
 
-  // 8G-7. Findings 5, 6, 7 regressions:
-  // (a) Finding 5: slow `snapshot-ls` pushing clock past `--max-wait` before retry attempt 2
-  // MUST abort with NO_STOCK without spawning attempt 2 past deadline!
+  // 8G-7. Findings 5, 6, 7 & Issue 6 Nits regressions:
+  // (a) Finding 5 + Nit A: slow `snapshot-ls` pushing clock past `--max-wait` before candidate 2 (`4090`)
+  // MUST abort with NO_STOCK without spawning candidate 2 OR adding `4090` to `triedGpus`!
   {
     const noNameDecision = evaluatePolicy(
-      ["retry-create", "--gpu", "4090D", "--interval", "10s", "--max-wait", "10s", "--confirm-billing", "--json"],
+      ["retry-create", "--gpu-candidates", "4090D,4090", "--interval", "10s", "--max-wait", "10s", "--confirm-billing", "--json"],
       DEFAULT_POLICY,
     );
     let clock = 0;
@@ -4207,15 +4326,14 @@ test("8G. Boot-aware cleanup (High 1), strict cleanup.stopped + state.json ledge
       policy: DEFAULT_POLICY,
       snapshotExisting: true,
       now: () => clock,
-      random: () => 0, // 8s jittered sleep (< 10s)
+      random: () => 0,
       sleep: async (ms) => {
         clock += ms;
         return true;
       },
       runCommand: async (_args, ctx) => {
         if (ctx.phase === "snapshot-ls") {
-          // 1st snapshot: 500ms; 2nd snapshot: 6s -> pushes clock past 10s deadline!
-          clock += createCalls === 0 ? 500 : 6_000;
+          clock += createCalls === 0 ? 500 : 10_000;
           return makeLsRes([]);
         }
         if (ctx.phase === "create") {
@@ -4232,6 +4350,8 @@ test("8G. Boot-aware cleanup (High 1), strict cleanup.stopped + state.json ledge
     assert.equal(createCalls, 1, "MUST NOT spawn attempt 2 after slow snapshot pushed past --max-wait");
     assert.equal(res.ok, false);
     assert.equal(res.exitCode, EXIT_CODE.NO_STOCK);
+    assert.equal(res.error.details.attempts, 1);
+    assert.deepEqual(res.error.details.triedGpus, ["4090D"], "Untried candidate 4090 must NOT appear in triedGpus");
   }
 
   // (b) Finding 6: `runName` is surfaced in error.details and error.hint on NETWORK errors and
@@ -4317,6 +4437,30 @@ test("8G. Boot-aware cleanup (High 1), strict cleanup.stopped + state.json ledge
     assert.equal(res.error.details.instanceUuid, "pro-ours-no-snap");
     assert.equal(res.error.details.runName, runNameSent);
     assert.equal(res.error.details.cleanup.stopped, true);
+
+    // Nit B: when snapshot-ls fails and no orphan matches our unique runName, `orphanCheckAttempted` is still true.
+    const ac2 = new AbortController();
+    const resNoMatch = await runRetryCreate(noNameDecision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      snapshotExisting: true,
+      cleanupPollMs: 1,
+      runCommand: async (_args, ctx) => {
+        if (ctx.phase === "snapshot-ls") return { exitCode: 1, signal: null, stdout: "", stderr: "flap" };
+        if (ctx.phase === "create") {
+          ac2.abort("SIGTERM");
+          return { exitCode: 1, signal: null, stdout: "", stderr: "dropped" };
+        }
+        if (ctx.phase === "orphan-check-ls") return makeLsRes([]);
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+      abortSignal: ac2.signal,
+    });
+    assert.equal(resNoMatch.error.details.inFlightUncertain, true);
+    assert.equal(resNoMatch.error.details.orphanCheckAttempted, true);
+    assert.equal(resNoMatch.mayHaveLiveInstance, true);
   }
 
   // Sanity check exported constants & helper

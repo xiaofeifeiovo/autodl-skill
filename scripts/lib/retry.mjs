@@ -763,6 +763,16 @@ export function emitRetryResult(
  * Async variant of `emitRetryResult` that awaits bounded delivery to `stdout`/`stderr`
  * without ever hanging on a full/undrained pipe.
  */
+/**
+ * Async variant of `emitRetryResult` that awaits delivery to `stdout`/`stderr`:
+ * - For `ok: true` or errors with `mayHaveLiveInstance: true` (where losing the UUID or
+ *   `runName` leaves a running GPU unreported), waits for drain (`timeoutMs: 0`) while
+ *   honoring `signal` so a full `2>&1` or `stdout` pipe never drops the UUID on a 0.5s timer!
+ * - For other errors (no live instance left), uses a bounded 500ms write timeout so a
+ *   permanently full pipe never hangs exit.
+ *
+ * Returns `{ delivered: boolean, aborted: boolean }`.
+ */
 export async function emitRetryResultAsync(
   wantsJson,
   result,
@@ -770,43 +780,62 @@ export async function emitRetryResultAsync(
     stdout = process.stdout,
     stderr = process.stderr,
     timeoutMs = DEFAULT_STREAM_WRITE_TIMEOUT_MS,
+    signal = undefined,
   } = {},
 ) {
-  const errTimeoutMs = Math.min(timeoutMs, 500);
+  const mustDeliver = Boolean(result.ok || result.mayHaveLiveInstance);
+  const effectiveTimeoutMs = mustDeliver ? 0 : Math.min(timeoutMs, 500);
+
   if (result.ok) {
     if (!result.outputDead?.stdout) {
-      await writeStreamChecked(stdout, formatRetrySuccessOutput(wantsJson, result.data), {
+      const res = await writeStreamChecked(stdout, formatRetrySuccessOutput(wantsJson, result.data), {
         isDead: Boolean(result.outputDead?.stdout),
         timeoutMs: 0,
+        signal,
       });
+      return { delivered: res.delivered, aborted: Boolean(res.aborted) };
     }
-    return;
+    return { delivered: false, aborted: false };
   }
 
   if (wantsJson) {
     const payload = `${JSON.stringify({ ok: false, error: result.error }, null, 2)}\n`;
     if (!result.outputDead?.stdout && !result.stdoutStalledOnAbort) {
-      const outRes = await writeStreamChecked(stdout, payload, { isDead: false, timeoutMs: errTimeoutMs });
-      if (outRes.delivered) return;
+      const outRes = await writeStreamChecked(stdout, payload, {
+        isDead: false,
+        timeoutMs: effectiveTimeoutMs,
+        signal,
+      });
+      if (outRes.delivered || outRes.aborted) {
+        return { delivered: outRes.delivered, aborted: Boolean(outRes.aborted) };
+      }
     }
     if (!result.outputDead?.stderr) {
-      await writeStreamChecked(stderr, payload, { isDead: false, timeoutMs: errTimeoutMs });
+      const errRes = await writeStreamChecked(stderr, payload, {
+        isDead: false,
+        timeoutMs: effectiveTimeoutMs,
+        signal,
+      });
+      return { delivered: errRes.delivered, aborted: Boolean(errRes.aborted) };
     }
-    return;
+    return { delivered: false, aborted: false };
   }
 
-  // Always attempt a bounded write to stderr unless stderr is actually broken (`EPIPE`),
+  // Always attempt to write to stderr unless stderr is actually broken (`EPIPE`),
   // so recovery from a transient stall never mutes the final error/cleanup notice.
   if (!result.outputDead?.stderr) {
     const lines = [`✖ ${result.error.message}`];
     if (result.error.hint) {
       lines.push(`  ${result.error.hint}`);
     }
-    await writeStreamChecked(stderr, `${lines.join("\n")}\n`, {
+    const errRes = await writeStreamChecked(stderr, `${lines.join("\n")}\n`, {
       isDead: false,
-      timeoutMs: errTimeoutMs,
+      timeoutMs: effectiveTimeoutMs,
+      signal,
     });
+    return { delivered: errRes.delivered, aborted: Boolean(errRes.aborted) };
   }
+  return { delivered: false, aborted: false };
 }
 
 /**
@@ -1141,6 +1170,7 @@ export async function runRetryCreate(
           },
         },
         outputDead: getOutputDead(),
+        mayHaveLiveInstance: true,
         ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
       };
     }
@@ -1514,6 +1544,7 @@ export async function runRetryCreate(
         },
       },
       outputDead: getOutputDead(),
+      ...(!cleanup.stopped ? { mayHaveLiveInstance: true } : {}),
       ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
       ...(stdoutStalledOnAbort ? { stdoutStalledOnAbort: true } : {}),
     };
@@ -1714,6 +1745,20 @@ export async function runRetryCreate(
       if (!writeRes.delivered) {
         if (writeRes.aborted) {
           stdoutStalledOnAbort = true;
+          stdoutDead = true;
+          // Issue 4: cancel any unsent `{ ok: true, uuid }` queued in libuv on stalled stdout so
+          // a reader draining during cleanup never receives a bogus success payload for a stopped GPU!
+          // Note: Node overrides `process.stdout.destroy()` as a no-op; closing `_handle` cancels
+          // the queued `uv_write` with ECANCELED while keeping fd 2 (`stderr`) open under `2>&1`.
+          try {
+            if (typeof stdout?._handle?.close === "function") {
+              stdout._handle.close();
+            } else if (typeof stdout?.destroy === "function" && !stdout.destroyed) {
+              stdout.destroy();
+            }
+          } catch {
+            // Ignore teardown error.
+          }
         } else {
           onOutputLost("stdout");
         }
@@ -1776,21 +1821,15 @@ export async function runRetryCreate(
         }
 
         const candidate = candidates[idx];
-        attempts++;
-        if (!triedGpuSet.has(candidate.gpu)) {
-          triedGpuSet.add(candidate.gpu);
-          triedGpus.push(candidate.gpu);
-        }
 
         // Confirm output pipe is still alive asynchronously (catches async EPIPE from
         // pipes closed during backoff sleep BEFORE spawning another `create`), without
         // hanging if stderr's pipe buffer is full.
         const progressOk = await logProgressAsync(
-          `↻ 第 ${attempts} 次尝试创建实例（GPU: ${candidate.gpu}，第 ${round} 轮，已等待 ${formatElapsedMs(now() - startedAt)} / 上限 ${formatElapsedMs(maxWaitMs)}）…`,
+          `↻ 第 ${attempts + 1} 次尝试创建实例（GPU: ${candidate.gpu}，第 ${round} 轮，已等待 ${formatElapsedMs(now() - startedAt)} / 上限 ${formatElapsedMs(maxWaitMs)}）…`,
         );
 
         if (!progressOk || isAborted()) {
-          attempts--;
           return buildInterruptedNoInstance();
         }
 
@@ -1798,13 +1837,18 @@ export async function runRetryCreate(
         // cannot be confused by instances created minutes earlier.
         const beforeUuids = await takeFreshLsSnapshot();
         if (isAborted()) {
-          attempts--;
           return buildInterruptedNoInstance();
         }
-        // Finding 5: re-check `--max-wait` after a slow snapshot so retries never launch past deadline.
-        if (attempts > 1 && now() >= deadline) {
-          attempts--;
+        // Finding 5: re-check `--max-wait` after a slow snapshot BEFORE recording this attempt
+        // or adding `candidate.gpu` to `triedGpus`.
+        if (attempts > 0 && now() >= deadline) {
           return buildNoStockExhausted();
+        }
+
+        attempts++;
+        if (!triedGpuSet.has(candidate.gpu)) {
+          triedGpuSet.add(candidate.gpu);
+          triedGpus.push(candidate.gpu);
         }
 
         const attemptForwardArgs = attachRunName(candidate.forwardArgs);
@@ -1831,7 +1875,7 @@ export async function runRetryCreate(
             }
             return buildInterruptedNoInstance({
               inFlightUncertain: true,
-              orphanCheckAttempted: beforeUuids !== null,
+              orphanCheckAttempted: beforeUuids !== null || hasUniqueRunName,
               ambiguousOrphanCandidates: match.ambiguous,
             });
           }
@@ -1841,16 +1885,19 @@ export async function runRetryCreate(
             error: {
               code: "GENERIC",
               message: `建卡子进程执行异常：${err instanceof Error ? err.message : String(err)}`,
-              hint: NON_NO_STOCK_HINT,
+              hint: `${NON_NO_STOCK_HINT}（本次实例名："${effectiveRunName}"）`,
               details: {
                 attempts,
                 elapsedMs: Math.max(0, now() - startedAt),
                 triedGpus,
                 candidates: candidateNames,
                 lastGpu: candidate.gpu,
+                runName: effectiveRunName,
               },
             },
+            mayHaveLiveInstance: true,
             outputDead: getOutputDead(),
+            ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
           };
         }
         currentPhase = "idle";
@@ -1925,7 +1972,7 @@ export async function runRetryCreate(
             }
             return buildInterruptedNoInstance({
               inFlightUncertain: true,
-              orphanCheckAttempted: beforeUuids !== null,
+              orphanCheckAttempted: beforeUuids !== null || hasUniqueRunName,
               ambiguousOrphanCandidates: match.ambiguous,
             });
           }
@@ -1995,6 +2042,7 @@ export async function runRetryCreate(
               ...(spawnErrTail ? { spawnError: spawnErrTail } : {}),
             },
           },
+          ...(!isDeterministicNoCreate || parsedUuid ? { mayHaveLiveInstance: true } : {}),
           outputDead: getOutputDead(),
           ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
         };
@@ -2162,7 +2210,9 @@ export async function runRetryCreate(
                 ...(spawnErrTail ? { spawnError: spawnErrTail } : {}),
               },
             },
+            mayHaveLiveInstance: true,
             outputDead: getOutputDead(),
+            ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
           };
         }
 
@@ -2190,7 +2240,9 @@ export async function runRetryCreate(
                 ...(spawnErrTail ? { spawnError: spawnErrTail } : {}),
               },
             },
+            mayHaveLiveInstance: true,
             outputDead: getOutputDead(),
+            ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
           };
         }
       }
@@ -2221,7 +2273,9 @@ export async function runRetryCreate(
               candidates: candidateNames,
             },
           },
+          mayHaveLiveInstance: true,
           outputDead: getOutputDead(),
+          ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
         };
       }
 

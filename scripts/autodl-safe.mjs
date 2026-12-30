@@ -471,6 +471,14 @@ async function main() {
     const childEnv = buildChildEnv(process.env, { token, policy });
 
     if (decision.commandKey === "retry-create") {
+      // Issue 3: absorb any late post-cleanup EPIPE/EIO/ECANCELED during process teardown so a
+      // closing reader right after cleanup never turns exit 143 into an uncaught exit 1.
+      const swallowLatePipeError = (err) => {
+        if (err?.code === "EPIPE" || err?.code === "EIO" || err?.code === "ECANCELED") return;
+      };
+      process.stdout.on("error", swallowLatePipeError);
+      process.stderr.on("error", swallowLatePipeError);
+
       const retryResult = await runRetryCreate(decision.retryPlan, {
         upstream,
         childEnv,
@@ -478,19 +486,45 @@ async function main() {
         wantsJson: decision.wantsJson,
         emitFinalOutput: true,
       });
+
+      let emitOutcome = { delivered: Boolean(retryResult.emitted), aborted: false };
+      let emitAbortExitCode = null;
       if (!retryResult.emitted) {
-        await emitRetryResultAsync(decision.wantsJson, retryResult);
+        const emitAc = new AbortController();
+        const emitSignalHandlers = new Map();
+        if (retryResult.mayHaveLiveInstance) {
+          for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) {
+            const fn = () => {
+              emitAbortExitCode = sig === "SIGINT" ? 130 : 143;
+              emitAc.abort(sig);
+            };
+            emitSignalHandlers.set(sig, fn);
+            process.on(sig, fn);
+          }
+        }
+        try {
+          emitOutcome = await emitRetryResultAsync(decision.wantsJson, retryResult, {
+            signal: retryResult.mayHaveLiveInstance ? emitAc.signal : undefined,
+          });
+        } finally {
+          for (const [sig, fn] of emitSignalHandlers) {
+            process.off(sig, fn);
+          }
+        }
       }
+
+      if (emitOutcome.aborted && emitAbortExitCode !== null) {
+        process.exit(emitAbortExitCode);
+      }
+
       const hasPendingStdout = (process.stdout.writableLength ?? 0) > 0;
-      const hasPendingStderr =
-        Boolean(retryResult.stderrBackpressured) || (process.stderr.writableLength ?? 0) > 0;
-      // Never call `process.exit(0)` while stdout still has pending data (prevents dropping
-      // the UUID on a full shared `2>&1` pipe). On error/abort exit, once GPU cleanup has
-      // finished, exit cleanly even if either pipe remains undrained.
-      if (!retryResult.ok && (hasPendingStdout || hasPendingStderr)) {
+      const hasPendingStderr = (process.stderr.writableLength ?? 0) > 0;
+      // Never drop pending output carrying a live instance's UUID / runName.
+      // When cleanup is finished (no live instance left), exit cleanly even if a pipe is full.
+      if (!retryResult.ok && !retryResult.mayHaveLiveInstance && (hasPendingStdout || hasPendingStderr)) {
         process.exit(retryResult.exitCode);
       }
-      if (retryResult.ok && !hasPendingStdout && hasPendingStderr) {
+      if ((retryResult.ok || retryResult.mayHaveLiveInstance) && !hasPendingStdout && hasPendingStderr) {
         process.exit(retryResult.exitCode);
       }
       process.exitCode = retryResult.exitCode;

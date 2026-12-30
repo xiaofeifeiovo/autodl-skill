@@ -1009,6 +1009,8 @@ const PRIORITY_CONFIG_SUBDIRS = new Set([
 
 const SKIP_NESTED_SUBDIRS = new Map([
   [".npm", new Set(["_cacache", "_logs", "_npx"])],
+  [".kube", new Set(["cache", "http-cache"])],
+  [".cache", new Set(["hub", "datasets", "xet", "modules"])],
   [
     ".config",
     new Set([
@@ -1027,6 +1029,38 @@ const SKIP_NESTED_SUBDIRS = new Map([
     ]),
   ],
 ]);
+
+/** High-value credential filenames always visited before bulk files or subdirectories. */
+const PRIORITY_CREDENTIAL_FILENAMES = new Set([
+  "credentials",
+  "credentials.json",
+  ".credentials.json",
+  "credentials.toml",
+  "credentials.db",
+  "config",
+  "config.json",
+  "config.toml",
+  "token",
+  "stored_tokens",
+  "adc.json",
+  "application_default_credentials.json",
+  "hosts.yml",
+  "auth.json",
+  "oauth_creds.json",
+  "mcp.json",
+  "mcp_config.json",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "netrc",
+  ".netrc",
+  ".env",
+]);
+
+/** Top-level symlinked filenames inside agent dot-dirs that represent credentials (not CLAUDE.md/AGENTS.md). */
+const AGENT_CREDENTIAL_SYMLINK_PATTERN =
+  /(?:cred|token|auth|secret|key|oauth|session|mcp|cookie|netrc|passwd|password|\.env)/i;
 
 /** Subdirectory names inside `~/.config/<app>/` that are agent skill symlink registries, not credentials. */
 const SKIP_CONFIG_DEPTH2_SUBDIRS = new Set(["skills"]);
@@ -1121,13 +1155,22 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       return;
     }
 
-    if (depth === 1 && topDotName === ".config") {
-      children.sort((a, b) => {
-        const pa = PRIORITY_CONFIG_SUBDIRS.has(a.name) ? 0 : 1;
-        const pb = PRIORITY_CONFIG_SUBDIRS.has(b.name) ? 0 : 1;
-        return pa - pb || a.name.localeCompare(b.name);
-      });
-    }
+    // Always visit priority credential files, symlinks, and regular files BEFORE descending
+    // into subdirectories (so large sibling caches like `~/.kube/cache` or 60 cached models
+    // under `~/.cache/huggingface/hub` or 2,000 filler files in `~/.aws` can never exhaust
+    // the scan budget before credentials are reached!).
+    const entryRank = (entry) => {
+      if (!entry.isDirectory()) {
+        if (PRIORITY_CREDENTIAL_FILENAMES.has(entry.name.toLowerCase())) return 0;
+        if (entry.isSymbolicLink()) return 1;
+        return 2;
+      }
+      if (depth === 1 && topDotName === ".config" && PRIORITY_CONFIG_SUBDIRS.has(entry.name)) {
+        return 3;
+      }
+      return 4;
+    };
+    children.sort((a, b) => entryRank(a) - entryRank(b) || a.name.localeCompare(b.name));
 
     const limit = Math.min(children.length, NESTED_SCAN_PER_DIR_LIMIT);
     for (let i = 0; i < limit; i++) {
@@ -1211,7 +1254,10 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
           // Ignore unreadable/vanished entries.
         }
       } else if (sub.isSymbolicLink()) {
-        // Protect symlinked credential files (and dangling file symlinks), but skip directory symlinks.
+        // Protect symlinked credential files (e.g. `.credentials.json`, `oauth_creds.json`,
+        // `mcp.json`, `auth.json`), without blocking project repos linked from prompt files
+        // like `~/.claude/CLAUDE.md -> ~/proj/CLAUDE.md`.
+        if (!AGENT_CREDENTIAL_SYMLINK_PATTERN.test(sub.name)) continue;
         const st = tryStatDevIno(subPath);
         if (!st || !st.isDirectory) {
           addIfSpecific(subPath);
@@ -1259,7 +1305,7 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
         const subPath = join(topCanon, subName);
         if (tryStatDevIno(subPath)?.isDirectory) {
           const subBudget = { remaining: NESTED_SCAN_PER_TOP_DIR_LIMIT };
-          scanNestedDotDir(subPath, entry.name, 1, null, subBudget);
+          scanNestedDotDir(subPath, entry.name, 1, SKIP_NESTED_SUBDIRS.get(entry.name) ?? null, subBudget);
         }
       }
       continue;
