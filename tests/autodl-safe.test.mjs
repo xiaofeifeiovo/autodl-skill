@@ -29,10 +29,8 @@ function makeTempHome() {
 
 test("blocks destructive and interactive commands even with --help", () => {
   const blocked = [
-    ["rm", "pro-123", "--yes"],
-    ["rm", "--help"],
-    ["release", "pro-123"],
     ["files", "rm", "pro-123", "/root/autodl-tmp/a"],
+    ["files", "rm", "--help"],
     ["guard", "cancel", "pro-123"],
     ["ssh", "pro-123", "--print"],
     ["tui"],
@@ -49,6 +47,59 @@ test("blocks destructive and interactive commands even with --help", () => {
       `Expected blocked: ${args.join(" ")}`,
     );
   }
+});
+
+test("enforces conditional release guardrails on rm and release", () => {
+  // Missing confirmation flags or using --force must be blocked.
+  for (const args of [
+    ["rm", "pro-123"],
+    ["rm", "pro-123", "--yes"],
+    ["rm", "pro-123", "--confirm-downloaded", "--yes"],
+    ["rm", "pro-123", "--confirm-no-reuse", "--yes"],
+    ["rm", "pro-123", "--confirm-downloaded", "--confirm-no-reuse"],
+    ["rm", "pro-123", "--confirm-downloaded=false", "--confirm-no-reuse", "--yes"],
+    ["rm", "pro-123", "--confirm-downloaded", "--confirm-no-reuse", "--yes", "--force"],
+    ["release", "pro-123", "--yes"],
+  ]) {
+    assert.throws(
+      () => evaluatePolicy(args),
+      (err) => err instanceof PolicyError && err.code === "GUARD_BLOCKED" && err.exitCode === EXIT_CODE.GUARD_BLOCKED,
+      `Expected blocked: ${args.join(" ")}`,
+    );
+  }
+
+  // With all 3 explicit confirmations and no --force, forward only upstream-compatible flags.
+  const rmOk = evaluatePolicy([
+    "rm",
+    "pro-123",
+    "--confirm-downloaded",
+    "--confirm-no-reuse",
+    "--yes",
+    "--json",
+  ]);
+  assert.equal(rmOk.commandKey, "rm");
+  assert.equal(rmOk.requiresToken, true);
+  assert.deepEqual(rmOk.forwardArgs, ["rm", "pro-123", "--yes", "--json"]);
+
+  const releaseOk = evaluatePolicy([
+    "release",
+    "pro-123",
+    "--confirm-downloaded",
+    "--confirm-no-reuse",
+    "-y",
+  ]);
+  assert.equal(releaseOk.commandKey, "release");
+  assert.deepEqual(releaseOk.forwardArgs, ["release", "pro-123", "-y"]);
+
+  // Policy kill-switch allowRelease=false blocks even confirmed rm.
+  assert.throws(
+    () =>
+      evaluatePolicy(
+        ["rm", "pro-123", "--confirm-downloaded", "--confirm-no-reuse", "--yes"],
+        { ...DEFAULT_POLICY, allowRelease: false },
+      ),
+    PolicyError,
+  );
 });
 
 test("allows --help on allowlisted commands without requiring token or injecting flags", () => {
@@ -297,6 +348,34 @@ process.stdout.write(JSON.stringify({
     assert.equal(payload.githubToken, null);
     assert.equal(payload.noSweep, null);
     assert.equal(payload.minBalance, null);
+
+    // 2b. Confirmed `rm` strips wrapper-only confirmation flags before forwarding.
+    const rmForwarded = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "rm",
+        "pro-123",
+        "--confirm-downloaded",
+        "--confirm-no-reuse",
+        "--yes",
+        "--json",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          XDG_CONFIG_HOME: join(fakeHome, ".config"),
+          AUTODL_TOKEN: "test_token_abcdef1234",
+          AUTODL_CLI_BIN: mockBin,
+        },
+      },
+    );
+    assert.equal(rmForwarded.status, 0, rmForwarded.stderr);
+    const rmPayload = JSON.parse(rmForwarded.stdout).data;
+    assert.deepEqual(rmPayload.argv, ["rm", "pro-123", "--yes", "--json"]);
+    assert.equal(rmPayload.hasToken, true);
 
     // 3. Real upstream `gpus --json` works end-to-end without a token.
     const gpus = spawnSync(process.execPath, [CLI_PATH, "gpus", "--json"], {

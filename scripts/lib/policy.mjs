@@ -27,6 +27,7 @@ export const DEFAULT_POLICY = Object.freeze({
   maxDiskGb: 100,
   minBalanceYuan: 5,
   allowedGpus: null, // null = any Pro GPU spec; or array of normalized aliases/ids
+  allowRelease: true, // conditional `rm` requiring prior `stop` + explicit confirm flags
   allowGitTokenForwarding: false,
   allowCustomBaseUrl: false,
   customBaseUrl: null,
@@ -109,6 +110,9 @@ export function loadPolicy(home) {
   }
   if (Array.isArray(raw.allowedGpus) && raw.allowedGpus.every((x) => typeof x === "string")) {
     policy.allowedGpus = raw.allowedGpus.map((x) => x.trim().toLowerCase()).filter(Boolean);
+  }
+  if (raw.allowRelease === false) {
+    policy.allowRelease = false;
   }
   if (raw.allowGitTokenForwarding === true) {
     policy.allowGitTokenForwarding = true;
@@ -214,6 +218,8 @@ const SUBCOMMAND_VALUE_FLAGS = {
   "queue resume": new Set([]),
   "queue cancel": new Set([]),
   "queue resolve": new Set([]),
+  rm: new Set([]),
+  release: new Set([]),
 };
 
 const TWO_LEVEL_GROUPS = new Set(["guard", "image", "files", "queue"]);
@@ -233,6 +239,8 @@ const ALLOWED_COMMANDS = new Set([
   "create",
   "start",
   "stop",
+  "rm",
+  "release",
   "exec",
   "push",
   "pull",
@@ -257,14 +265,6 @@ const ALLOWED_COMMANDS = new Set([
 const TOKEN_OPTIONAL_COMMANDS = new Set(["gpus", "regions", "guard list"]);
 
 const BLOCKED_EXPLANATIONS = {
-  rm: {
-    msg: "安全护栏已拦截 `rm`：永久释放实例会清空全部数据且不可恢复。",
-    hint: "请使用 `stop` 关机停止计费；如确实需要永久释放，请由人工在 AutoDL 控制台或直接使用原始 `autodl` 执行。",
-  },
-  release: {
-    msg: "安全护栏已拦截 `release`：永久释放实例会清空全部数据且不可恢复。",
-    hint: "请使用 `stop` 关机停止计费；如确实需要永久释放，请由人工在 AutoDL 控制台或直接使用原始 `autodl` 执行。",
-  },
   "files rm": {
     msg: "安全护栏已拦截 `files rm`：远程递归删除不可恢复。",
     hint: "如确需清理实例文件，请由人工核对后处理，或在明确范围内谨慎使用 `exec`。",
@@ -504,9 +504,54 @@ export function evaluatePolicy(
   }
 
   const injected = [];
+  const stripIndices = new Set();
   const maxTtlSeconds = parseDurationSeconds(policy.maxTtl) ?? 4 * 3600;
 
   // 3. Per-command guardrails.
+  if (commandKey === "rm" || commandKey === "release") {
+    if (!policy.allowRelease) {
+      throw new PolicyError(
+        `安全护栏已拦截 \`${commandKey}\`：当前策略已禁用实例释放（allowRelease=false）。`,
+        "请使用 `stop <id>` 关机停止计费，或由人工在控制台释放。",
+      );
+    }
+    if (getFlag(flags, "--force")) {
+      throw new PolicyError(
+        `安全护栏已拦截 \`${commandKey} --force\`：禁止跳过关机步骤强行释放实例。`,
+        "请先执行 `node scripts/autodl-safe.mjs stop <id> --json` 确认已关机，再执行带安全确认参数的 `rm`。",
+      );
+    }
+
+    const confirmDownloadedFlags = getAllFlags(flags, "--confirm-downloaded");
+    const confirmNoReuseFlags = getAllFlags(flags, "--confirm-no-reuse");
+    const confirmYesFlags = [...getAllFlags(flags, "--yes"), ...getAllFlags(flags, "-y")];
+
+    const missing = [];
+    if (confirmDownloadedFlags.length === 0 || !confirmDownloadedFlags.every((f) => f.value === true)) {
+      missing.push("--confirm-downloaded");
+    }
+    if (confirmNoReuseFlags.length === 0 || !confirmNoReuseFlags.every((f) => f.value === true)) {
+      missing.push("--confirm-no-reuse");
+    }
+    if (confirmYesFlags.length === 0 || !confirmYesFlags.every((f) => f.value === true)) {
+      missing.push("--yes");
+    }
+
+    if (missing.length > 0) {
+      throw new PolicyError(
+        `安全护栏已拦截 \`${commandKey}\`：永久释放实例会清空全部数据且不可恢复，缺少必需确认参数：${missing.join(" ")}。`,
+        "请先确认：1) 所需产物已完整下载到本地并核验；2) 之后不再复用此实例（且获用户授权）；3) 已先执行 `stop <id>` 关机；随后加上 `--confirm-downloaded --confirm-no-reuse --yes` 重试。",
+      );
+    }
+
+    // Strip wrapper-only confirmation flags before forwarding to upstream `autodl rm`.
+    for (const f of flags) {
+      if (f.name === "--confirm-downloaded" || f.name === "--confirm-no-reuse") {
+        stripIndices.add(f.index);
+      }
+    }
+  }
+
   if (commandKey === "info") {
     if (getFlag(flags, "--show-password")) {
       throw new PolicyError(
@@ -684,8 +729,10 @@ export function evaluatePolicy(
     !TOKEN_OPTIONAL_COMMANDS.has(commandKey) &&
     !(commandKey === "images" && Boolean(getFlag(flags, "--base")));
 
-  // Insert injected flags right before `--` (or at end of head) so Commander parses them cleanly.
-  const forwardArgs = [...head, ...injected, ...tail];
+  // Strip wrapper-only flags and insert injected flags right before `--` (or at end of head).
+  const sanitizedHead =
+    stripIndices.size > 0 ? head.filter((_, idx) => !stripIndices.has(idx)) : head;
+  const forwardArgs = [...sanitizedHead, ...injected, ...tail];
 
   return {
     commandKey,

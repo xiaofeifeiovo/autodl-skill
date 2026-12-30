@@ -36,11 +36,14 @@ $CLI exec <id> "nvidia-smi" --json
 $CLI exec <id> "pip install -r requirements.txt && python eval.py" \
   --cwd /root/autodl-tmp/project --timeout 45m --json
 
-# 4. 安全回传结果目录（优先用 queue add --download --wait）
-$CLI queue add <id> /root/autodl-tmp/project/outputs ./outputs --download --wait --json
+# 4. 安全回传结果目录（优先用 queue add --download --checksum --wait）
+$CLI queue add <id> /root/autodl-tmp/project/outputs ./outputs --download --checksum --wait --json
 
-# 5. 立即关机并校验 stopped: true
+# 5. 无后续操作时立即关机并校验 stopped: true
 $CLI stop <id> --json
+
+# 6.（可选）若所有产物已核验完整且确认之后不再复用该实例，等待进入 shutdown 后释放：
+$CLI rm <id> --confirm-downloaded --confirm-no-reuse --yes --json
 ```
 
 ## 工作流 3：复用之前已关机的实例（省去重装环境）
@@ -74,7 +77,22 @@ $CLI deploy owner/repo --gpu 4090D --start "python benchmark.py" --ttl 2h --json
 $CLI deploy owner/repo --instance <id> --start "python benchmark.py" --ttl 2h --json
 ```
 
-## 工作流 5：超时实例兜底清理
+## 工作流 5：数据下载完毕且不再复用 → 安全释放实例
+
+仅在**全部所需数据已下载到本地核验无误**且**确认不再复用该实例（并获用户同意）**时执行：
+
+```bash
+# 1. 确认所有产出已下载并校验
+$CLI queue add <id> /root/autodl-tmp/project/outputs ./outputs --download --checksum --wait --json
+
+# 2. 先关机（确保停止计费且达到 shutdown 状态；禁止使用 --force）
+$CLI stop <id> --json
+
+# 3. 确认状态已变为 shutdown 后再释放（若仍在 shutting_down，稍等几秒用 ls/info 确认后再试）
+$CLI rm <id> --confirm-downloaded --confirm-no-reuse --yes --json
+```
+
+## 工作流 6：超时实例兜底清理
 
 ```bash
 # 查看本地台账记录

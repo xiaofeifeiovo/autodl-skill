@@ -38,6 +38,7 @@
 | `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] --wait` | 自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5` |
 | `start <id>` | `[--ttl 2h] [--start-command <cmd>] --wait` | 自动补 `--ttl` 并限制不超过 `maxTtl` |
 | `stop <id>` | `--json` | 关机并校验状态确实离开 `running`/`starting`（返回 `stopped: true/false`） |
+| `rm <id>` / `release <id>` | `--confirm-downloaded --confirm-no-reuse --yes --json` | **有条件释放（不可逆）**：须先 `stop` 处于 `shutdown` 状态；强制要求三个确认参数，禁用 `--force`（也可在 `policy.json` 设 `allowRelease: false` 彻底关闭） |
 | `exec <id> <cmd...>` | `[--cwd <dir>] [--timeout 30m] [--env K=V] [--pty]` | 禁止 `--start`；默认走 `bash -lc` 登录 shell；透传远程退出码 |
 | `run <cmd...>` | `--gpu <spec> [--sync <dir>] [--workdir <dir>] [--pull <remote>] [--pull-to <local>] [--ttl 2h] [--on-finish poweroff\|keep]` | 自动补/限制 TTL、GPU、磁盘、余额；禁止 `--on-finish release`；校验本地同步/下载路径 |
 | `deploy <repo>` | `--gpu <spec> \| --instance <id> [--branch <b >] [--dir <d>] [--setup <cmd>\|--no-setup] [--start <cmd>] [--detach] [--ttl 2h]` | 自动补/限制 TTL 等；禁止 `--git-token` 与 `--on-finish release`；隔离本机 `GITHUB_TOKEN` |
@@ -59,9 +60,9 @@
 ## 3. 代码层强制拦截的命令与参数
 
 - **拦截的命令**（返回 `GUARD_BLOCKED`，退出码 `5`）：
-  `rm`、`release`、`files rm`、`guard cancel`、`ssh`、`tui`、`mcp`、`login`、`logout`
+  `files rm`、`guard cancel`、`ssh`、`tui`、`mcp`、`login`、`logout`（若 `policy.json` 设 `allowRelease: false` 也会拦截 `rm`/`release`）
 - **拦截的参数**：
-  `--token`、`--base-url`、`--no-sweep`、`--show-password`、`--git-token`、`--on-finish release`，以及 `exec`/`push`/`pull`/`files` 上的 `--start`。
+  `--token`、`--base-url`、`--no-sweep`、`--show-password`、`--git-token`、`--on-finish release`、`rm --force`，以及 `exec`/`push`/`pull`/`files` 上的 `--start`。
 - **剥离的环境变量**：
   子进程启动前自动清除 `AUTODL_BASE_URL`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、`GIT_TOKEN`、`GITHUB_TOKEN`、`GITEE_TOKEN`。
 

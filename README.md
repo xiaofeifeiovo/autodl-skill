@@ -17,7 +17,7 @@
 |---|---|
 | **凭证防泄露** | macOS 默认存系统 Keychain（通过 `security -i` + `-X` 十六进制走 stdin 写入，零 argv 暴露）；禁用 `--token`、`--base-url`（防提示词注入将 Token 发往恶意域名）与 `info --show-password` |
 | **宿主 Git 凭证隔离** | 自动从子进程环境剥离 `GIT_TOKEN` / `GITHUB_TOKEN` / `GITEE_TOKEN`，并禁用 `--git-token`（避免部署公开仓库时把本机高权限 Token 发往远端容器，也规避上游失败时残留 `.git/config`） |
-| **不可逆操作拦截** | 禁用 `rm` / `release`（永久清空实例）、`files rm`（递归删文件）、`guard cancel`（取消定时关机）、`--on-finish release` |
+| **不可逆操作拦截** | 禁用 `files rm`（递归删文件）、`guard cancel`（取消定时关机）、`--on-finish release` 与 `rm --force`；`rm`/`release` 实行**有条件放行**（须先 `stop` 关机，且显式传 `--confirm-downloaded --confirm-no-reuse --yes`；亦可在 `policy.json` 设 `"allowRelease": false` 彻底禁用） |
 | **成本上限控制** | `create`/`start`/`run`/`deploy` 缺失 `--ttl` 时自动补 `--ttl 2h`，强制限制 TTL ≤ `4h`、`--num` ≤ `1`、`--disk` ≤ `100` GB、`--min-balance` ≥ `¥5`；禁用 `--no-sweep` 与 `exec`/`push`/`pull`/`files` 的无 TTL `--start` |
 | **敏感路径保护** | 拦截 `push`/`run --sync`/`queue add` 上传 `~/.ssh`、`~/.aws`、`~/.config/autodl*`、`~/.gemini`、`~/.codex`、`~/.claude`、`/etc` 等敏感目录，拦截下载覆盖这些目录 |
 | **环境覆盖防绕过** | 护栏上限仅从人工维护的 `~/.config/autodl-safe/policy.json` 读取（且有代码硬顶），不接受 Agent 在单条命令前缀里通过环境变量调高上限 |
@@ -98,6 +98,7 @@ node scripts/autodl-safe.mjs doctor
   "maxGpus": 2,
   "maxDiskGb": 200,
   "minBalanceYuan": 10,
+  "allowRelease": true,
   "allowedGpus": ["4090", "4090d", "3090"]
 }
 ```
