@@ -5,29 +5,38 @@ export const DEFAULT_SIGNAL_GRACE_MS = 30_000;
 
 /**
  * Spawn a child process isolated in its own POSIX process group (`detached: true`)
- * so terminal Ctrl-C (SIGINT broadcast to the foreground process group) hits ONLY
- * this wrapper — preventing double-SIGINT delivery that would cause upstream `run`
- * and `deploy` to skip graceful GPU power_off.
+ * with piped stdout/stderr drained through the wrapper.
  *
- * Signal translation & grace window:
- * - Upstream `run` and `deploy` handle only SIGINT and SIGTERM; SIGHUP (terminal
- *   close) and SIGQUIT would kill upstream outright without calling `power_off`.
- *   We translate SIGHUP and SIGQUIT to SIGTERM before forwarding.
- * - Upstream removes its signal handlers after the first signal, so a second rapid
- *   signal kills it mid-cleanup. We forward only the FIRST termination signal, then
- *   absorb duplicates for `graceMs` (default 30s) so graceful `power_off` completes.
+ * Why both process-group isolation AND piped stdout/stderr are required:
+ * 1. Terminal Ctrl-C broadcasts SIGINT to the foreground process group. Isolating the
+ *    child prevents double-SIGINT delivery that would trigger upstream's second-Ctrl-C
+ *    force-quit and skip GPU `power_off`.
+ * 2. Upstream `run`/`deploy` only handle SIGINT and SIGTERM; SIGHUP (terminal close)
+ *    and SIGQUIT kill upstream immediately without `power_off`. We translate SIGHUP
+ *    and SIGQUIT to SIGTERM and absorb duplicate signals during a 30s grace window.
+ * 3. When a terminal closes (EIO) or an agent host pipe breaks (EPIPE), an inherited
+ *    stderr/stdout causes upstream's `warn()` inside its signal handler to crash with
+ *    uncaught EIO/EPIPE BEFORE `power_off` runs. Piping child stdout/stderr through
+ *    the wrapper lets us swallow parent write errors, keep draining child pipes so
+ *    cleanup never crashes or stalls, and trigger one SIGTERM when output is lost.
  *
  * The child is NOT `.unref()`ed, so the wrapper waits for graceful shutdown to finish.
  */
 export function spawnForwardedChildDetailed(
   command,
   args,
-  { env, stdio = "inherit", cwd, graceMs = DEFAULT_SIGNAL_GRACE_MS } = {},
+  {
+    env,
+    cwd,
+    graceMs = DEFAULT_SIGNAL_GRACE_MS,
+    stdout = process.stdout,
+    stderr = process.stderr,
+  } = {},
 ) {
   return new Promise((resolveExit, reject) => {
     const isPosix = process.platform !== "win32";
     const child = spawn(command, args, {
-      stdio,
+      stdio: ["inherit", "pipe", "pipe"],
       env,
       cwd,
       detached: isPosix,
@@ -37,6 +46,10 @@ export function spawnForwardedChildDetailed(
     let firstForwardedAt = null;
     let firstSignal = null;
     let suppressedNoticePrinted = false;
+    let stdoutDead = false;
+    let stderrDead = false;
+    let stdoutPaused = false;
+    let stderrPaused = false;
 
     const sendToChild = (sig) => {
       if (isPosix && typeof child.pid === "number") {
@@ -63,15 +76,15 @@ export function spawnForwardedChildDetailed(
       if (firstForwardedAt !== null) {
         const elapsed = now - firstForwardedAt;
         if (elapsed < graceMs) {
-          if (!suppressedNoticePrinted) {
+          if (!suppressedNoticePrinted && !stderrDead) {
             suppressedNoticePrinted = true;
             const remainingSec = Math.max(1, Math.ceil((graceMs - elapsed) / 1000));
             try {
-              process.stderr.write(
+              stderr.write(
                 `⚠ 正在等待实例安全收尾关机，已忽略重复中断信号（${remainingSec}s 宽限期内不强制终止）…\n`,
               );
             } catch {
-              // Ignore EPIPE if stderr is closed (e.g. terminal hangup).
+              stderrDead = true;
             }
           }
           return;
@@ -87,6 +100,95 @@ export function spawnForwardedChildDetailed(
       sendToChild(translatedSig);
     };
 
+    const onOutputLost = (which) => {
+      if (which === "stdout") {
+        if (stdoutDead) return;
+        stdoutDead = true;
+        if (stdoutPaused) {
+          stdoutPaused = false;
+          try {
+            child.stdout?.resume();
+          } catch {
+            // Ignore closed stream.
+          }
+        }
+      } else {
+        if (stderrDead) return;
+        stderrDead = true;
+        if (stderrPaused) {
+          stderrPaused = false;
+          try {
+            child.stderr?.resume();
+          } catch {
+            // Ignore closed stream.
+          }
+        }
+      }
+      // Output sink disappeared (terminal closed / broken pipe): ask upstream to
+      // gracefully power off instead of continuing unattended until TTL.
+      forwardSignal("SIGTERM");
+    };
+
+    const onStdoutErr = () => onOutputLost("stdout");
+    const onStderrErr = () => onOutputLost("stderr");
+    const onStdoutDrain = () => {
+      if (stdoutPaused) {
+        stdoutPaused = false;
+        try {
+          child.stdout?.resume();
+        } catch {
+          // Ignore closed stream.
+        }
+      }
+    };
+    const onStderrDrain = () => {
+      if (stderrPaused) {
+        stderrPaused = false;
+        try {
+          child.stderr?.resume();
+        } catch {
+          // Ignore closed stream.
+        }
+      }
+    };
+
+    stdout.on("error", onStdoutErr);
+    stdout.on("close", onStdoutErr);
+    stdout.on("drain", onStdoutDrain);
+    stderr.on("error", onStderrErr);
+    stderr.on("close", onStderrErr);
+    stderr.on("drain", onStderrDrain);
+
+    child.stdout?.on("data", (chunk) => {
+      if (stdoutDead) return; // Drain silently so child cleanup never hits EPIPE/EIO.
+      try {
+        const ok = stdout.write(chunk);
+        if (!ok && !stdoutDead) {
+          stdoutPaused = true;
+          child.stdout?.pause();
+        }
+      } catch {
+        onOutputLost("stdout");
+      }
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      if (stderrDead) return; // Drain silently so child cleanup never hits EPIPE/EIO.
+      try {
+        const ok = stderr.write(chunk);
+        if (!ok && !stderrDead) {
+          stderrPaused = true;
+          child.stderr?.pause();
+        }
+      } catch {
+        onOutputLost("stderr");
+      }
+    });
+
+    // Swallow stream errors on child pipes during abrupt teardown.
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+
     const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
     const handlers = new Map();
     for (const sig of signals) {
@@ -99,6 +201,12 @@ export function spawnForwardedChildDetailed(
       for (const [sig, fn] of handlers) {
         process.off(sig, fn);
       }
+      stdout.off("error", onStdoutErr);
+      stdout.off("close", onStdoutErr);
+      stdout.off("drain", onStdoutDrain);
+      stderr.off("error", onStderrErr);
+      stderr.off("close", onStderrErr);
+      stderr.off("drain", onStderrDrain);
     };
 
     child.on("error", (err) => {

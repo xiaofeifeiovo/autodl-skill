@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -677,6 +678,26 @@ test("2B. locateUpstreamCli strictly pins local @minato-aqukin/autodl-cli@0.3.1"
     } finally {
       rmSync(outsidePkg, { recursive: true, force: true });
     }
+
+    // Low 5: Whole `node_modules` directory symlinked outside `skillRoot` MUST also be rejected.
+    const outsideNm = makeTempDir("autodl-outside-nm-");
+    try {
+      const extPkg = join(outsideNm, "@minato-aqukin", "autodl-cli");
+      mkdirSync(join(extPkg, "dist"), { recursive: true });
+      writeFileSync(
+        join(extPkg, "package.json"),
+        JSON.stringify({ name: "@minato-aqukin/autodl-cli", version: EXPECTED_UPSTREAM_VERSION }),
+      );
+      writeFileSync(join(extPkg, "dist", "cli.js"), "// outside nm 0.3.1\n");
+      rmSync(join(fakeRoot, "node_modules"), { recursive: true, force: true });
+      symlinkSync(outsideNm, join(fakeRoot, "node_modules"));
+
+      const escapedNm = locateUpstreamCli({ skillRoot: fakeRoot });
+      assert.equal(escapedNm.found, false);
+      assert.match(escapedNm.error, /越出/);
+    } finally {
+      rmSync(outsideNm, { recursive: true, force: true });
+    }
   } finally {
     rmSync(fakeRoot, { recursive: true, force: true });
   }
@@ -986,6 +1007,114 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
     );
     assert.equal(safeResolve.commandKey, "queue resolve");
 
+    // High 1 regression: symlinked dotfiles (`~/.aws -> ~/dotfiles/aws`, `~/.zshrc -> ~/dotfiles/zshrc`)
+    // and hardlinked dotfiles (`./notes.txt` -> `~/.git-credentials`) MUST ALL be blocked!
+    const dotfilesDir = join(fakeHome, "dotfiles");
+    mkdirSync(join(dotfilesDir, "aws"), { recursive: true });
+    writeFileSync(join(dotfilesDir, "aws", "credentials"), "aws_secret_key=fake\n");
+    writeFileSync(join(dotfilesDir, "zshrc"), "export SECRET=1\n");
+    symlinkSync(join(dotfilesDir, "aws"), join(fakeHome, ".aws"));
+    symlinkSync(join(dotfilesDir, "zshrc"), join(fakeHome, ".zshrc"));
+    writeFileSync(join(fakeHome, ".git-credentials"), "https://user:tok@github.com\n");
+    linkSync(join(fakeHome, ".git-credentials"), join(fakeWork, "notes.txt"));
+
+    for (const args of [
+      ["push", "pro-1", "~/.aws/credentials", "/root/x"],
+      ["push", "pro-1", join(fakeHome, ".aws", "credentials"), "/root/x"],
+      ["push", "pro-1", join(dotfilesDir, "aws"), "/root/x"],
+      ["push", "pro-1", dotfilesDir, "/root/x"],
+      ["push", "pro-1", "~/.zshrc", "/root/x"],
+      ["push", "pro-1", join(dotfilesDir, "zshrc"), "/root/x"],
+      ["push", "pro-1", "./notes.txt", "/root/x"],
+    ]) {
+      assert.throws(
+        () => evaluatePolicy(args, DEFAULT_POLICY, ctx),
+        PolicyError,
+        `Expected symlinked/hardlinked dotfile upload blocked: ${JSON.stringify(args)}`,
+      );
+    }
+    // Downloading from `~/dotfiles` (ancestor of symlinked `~/.aws` / `~/.zshrc`) is also blocked!
+    assert.throws(
+      () =>
+        evaluatePolicy(["queue", "add", "pro-1", "/root/out", "./zshrc", "--download"], DEFAULT_POLICY, {
+          ...ctx,
+          cwd: dotfilesDir,
+        }),
+      PolicyError,
+    );
+
+    // Low 2 regression: cwd being the parent of home (e.g. /Users) MUST still block downloads!
+    assert.throws(
+      () =>
+        evaluatePolicy(["queue", "add", "pro-1", "/root/out", "./out", "--download"], DEFAULT_POLICY, {
+          ...ctx,
+          cwd: dirname(fakeHome),
+        }),
+      PolicyError,
+    );
+
+    // Medium 1 regression: T3 Code (`~/.t3/worktrees/*`, `~/.t3/scratch/*`) & Codex (`~/.codex/worktrees/*`)
+    // worktrees are allowed, while `~/.t3`, `~/.t3/userdata`, `~/.codex`, `~/.codex/auth.json`, and
+    // symlinks inside worktrees pointing to `~/.ssh` remain BLOCKED!
+    const t3ScratchProj = join(fakeHome, ".t3", "scratch", "thread-1");
+    const t3WorktreeProj = join(fakeHome, ".t3", "worktrees", "wt-1");
+    const t3Userdata = join(fakeHome, ".t3", "userdata");
+    const codexWtProj = join(fakeHome, ".codex", "worktrees", "wt-2");
+    mkdirSync(join(t3ScratchProj, "src"), { recursive: true });
+    mkdirSync(t3WorktreeProj, { recursive: true });
+    mkdirSync(t3Userdata, { recursive: true });
+    mkdirSync(codexWtProj, { recursive: true });
+    writeFileSync(join(fakeHome, ".codex", "auth.json"), "{}\n");
+    symlinkSync(join(fakeHome, ".ssh"), join(t3ScratchProj, "leak-ssh"));
+
+    assert.equal(
+      evaluatePolicy(["push", "pro-1", "./src", "/root/x"], DEFAULT_POLICY, { ...ctx, cwd: t3ScratchProj })
+        .commandKey,
+      "push",
+    );
+    assert.equal(
+      evaluatePolicy(["queue", "add", "pro-1", "/root/out", "./outputs", "--download"], DEFAULT_POLICY, {
+        ...ctx,
+        cwd: t3WorktreeProj,
+      }).commandKey,
+      "queue add",
+    );
+    assert.equal(
+      evaluatePolicy(["queue", "add", "pro-1", "/root/out", ".", "--download"], DEFAULT_POLICY, {
+        ...ctx,
+        cwd: codexWtProj,
+      }).commandKey,
+      "queue add",
+    );
+    for (const badWorktreeCase of [
+      { args: ["push", "pro-1", "./leak-ssh", "/root/x"], cwd: t3ScratchProj },
+      { args: ["push", "pro-1", t3Userdata, "/root/x"], cwd: t3ScratchProj },
+      { args: ["push", "pro-1", join(fakeHome, ".t3"), "/root/x"], cwd: fakeWork },
+      { args: ["push", "pro-1", join(fakeHome, ".t3", "scratch"), "/root/x"], cwd: fakeWork },
+      { args: ["push", "pro-1", join(fakeHome, ".codex", "auth.json"), "/root/x"], cwd: codexWtProj },
+      { args: ["queue", "add", "pro-1", "/root/out", ".", "--download"], cwd: t3Userdata },
+    ]) {
+      assert.throws(
+        () => evaluatePolicy(badWorktreeCase.args, DEFAULT_POLICY, { ...ctx, cwd: badWorktreeCase.cwd }),
+        PolicyError,
+        `Expected blocked dot-worktree escape: ${JSON.stringify(badWorktreeCase)}`,
+      );
+    }
+
+    // Low 1 regression: symlinked namespace dir in transfers/ MUST throw (defeating decoy-record bypass)!
+    const outsideNs = makeTempDir("autodl-ext-ns-");
+    try {
+      const symlinkNsPath = join(fakeHome, ".config", "autodl-cli", "transfers", "evilns1234567890");
+      symlinkSync(outsideNs, symlinkNsPath);
+      assert.throws(
+        () => evaluatePolicy(["queue", "resume", jobIdDownload], DEFAULT_POLICY, ctx),
+        PolicyError,
+      );
+      rmSync(symlinkNsPath, { force: true });
+    } finally {
+      rmSync(outsideNs, { recursive: true, force: true });
+    }
+
     // Safe project paths succeed (including `.` and `./outputs` inside a sibling project of SKILL_ROOT!).
     const siblingProject = join(dirname(fakeSkillRoot), "my-ml-project");
     mkdirSync(siblingProject, { recursive: true });
@@ -1151,6 +1280,74 @@ process.exit(code);
     assert.equal(mixedSignals.exitCode, 0);
     assert.deepEqual(mixedSignals.data.receivedSignals, ["SIGINT"]);
     assert.equal(mixedSignals.data.cleanedUp, true);
+
+    // 4F (High 2). Broken pipe / dead stderr on wrapper MUST NOT crash upstream with EPIPE/EIO
+    // when upstream writes warnings during cleanup — wrapper absorbs EPIPE, sends 1 SIGTERM,
+    // keeps draining child stderr, and upstream completes graceful power_off cleanly!
+    const noisyUpstream = join(dir, "noisy-upstream.mjs");
+    const noisyOut = join(dir, "result-broken-pipe.json");
+    writeFileSync(
+      noisyUpstream,
+      `import { writeFileSync } from "node:fs";
+const outPath = process.argv[2];
+let receivedSignals = [];
+let cleanedUp = false;
+
+const onTerm = (sig) => {
+  process.off("SIGINT", onSigint);
+  process.off("SIGTERM", onSigterm);
+  receivedSignals.push(sig);
+  // Matches upstream AutoDL-cli calling warn() -> process.stderr.write() inside onSignal!
+  process.stderr.write("收到中断信号，正在安全收尾…\\n");
+  writeFileSync(outPath, JSON.stringify({ receivedSignals, cleanedUp }));
+  setTimeout(() => {
+    process.stderr.write("实例已关机，计费已停止\\n");
+    cleanedUp = true;
+    writeFileSync(outPath, JSON.stringify({ receivedSignals, cleanedUp }));
+    process.exit(0);
+  }, 150);
+};
+const onSigint = () => onTerm("SIGINT");
+const onSigterm = () => onTerm("SIGTERM");
+process.on("SIGINT", onSigint);
+process.on("SIGTERM", onSigterm);
+
+process.stdout.write("READY\\n");
+// Emit ongoing logs on stderr like run streaming remote output.
+setInterval(() => {
+  process.stderr.write("epoch progress...\\n");
+}, 30);
+`,
+    );
+
+    const brokenPipeWrapper = spawn(
+      process.execPath,
+      [wrapperDriver, noisyUpstream, noisyOut],
+      { detached: true, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    await new Promise((resolveReady, rejectReady) => {
+      let buf = "";
+      brokenPipeWrapper.stdout.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (buf.includes("READY")) resolveReady();
+      });
+      brokenPipeWrapper.on("error", rejectReady);
+      brokenPipeWrapper.on("close", (c) => rejectReady(new Error(`Exited early: ${c}`)));
+    });
+
+    // Destroy BOTH parent reader pipes (simulating terminal closed / agent host died mid-stream)
+    // WITHOUT even sending a signal manually — wrapper must detect EPIPE, send 1 SIGTERM, drain
+    // child stderr so child never hits EPIPE/EIO, and wait for graceful exit 0!
+    brokenPipeWrapper.stdout.destroy();
+    brokenPipeWrapper.stderr.destroy();
+
+    const bpExitCode = await new Promise((resolveExit) => {
+      brokenPipeWrapper.on("close", (code) => resolveExit(code));
+    });
+    const bpData = JSON.parse(readFileSync(noisyOut, "utf8"));
+    assert.equal(bpExitCode, 0);
+    assert.deepEqual(bpData.receivedSignals, ["SIGTERM"]);
+    assert.equal(bpData.cleanedUp, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -813,9 +813,99 @@ function expandTildePath(rawPath, home) {
 }
 
 /**
+ * Explicit safe workspace subtrees under dot-directories (e.g., T3 Code / Codex worktrees).
+ * Only strict children inside these directories are exempted from the blanket `~/.*` block,
+ * and only when none of the parent components are symlinks. Sibling secrets like
+ * `~/.t3/userdata`, `~/.codex/auth.json`, `~/.codex/config.toml` remain blocked.
+ */
+const ALLOWED_WORKTREE_PARENTS = new Map([
+  [".t3", new Set(["worktrees", "scratch"])],
+  [".codex", new Set(["worktrees"])],
+]);
+
+function isSafeNonSymlinkDir(dirPath) {
+  try {
+    const st = lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isInsideAllowedWorktreeRoot(candidateCanonical, homeCanonical) {
+  for (const [dotDir, subDirs] of ALLOWED_WORKTREE_PARENTS) {
+    const dotPath = join(homeCanonical, dotDir);
+    if (!isSafeNonSymlinkDir(dotPath)) continue;
+    for (const sub of subDirs) {
+      const subPath = join(dotPath, sub);
+      if (!isSafeNonSymlinkDir(subPath)) continue;
+      if (isStrictAncestorPath(resolveCanonicalPath(subPath), candidateCanonical)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Enumerate real `~/.*` entries in `homeCanonical` and resolve each one so that
+ * symlinked dotfiles (e.g., `~/.aws -> ~/dotfiles/aws`, `~/.zshrc -> ~/dotfiles/zshrc`)
+ * and hardlinked dotfiles (e.g., `./notes.txt` hardlinked to `~/.git-credentials`)
+ * are protected by canonical path, ancestor (`~/dotfiles`), and `(dev, ino)` checks.
+ */
+function collectHomeDotSensitiveRoots(homeCanonical) {
+  const roots = [];
+  let entries;
+  try {
+    entries = readdirSync(homeCanonical, { withFileTypes: true });
+  } catch {
+    return roots;
+  }
+
+  const addIfSpecific = (p) => {
+    let canonical;
+    try {
+      canonical = resolveCanonicalPath(p);
+    } catch {
+      return;
+    }
+    // Never add `/`, `~`, or an ancestor of `~` (e.g., from a bizarre `~/.loop -> ~` link).
+    if (isSameOrInsidePath(homeCanonical, canonical)) return;
+    roots.push(canonical);
+  };
+
+  for (const entry of entries) {
+    if (!entry.name.startsWith(".") || entry.name === "." || entry.name === "..") continue;
+    const full = join(homeCanonical, entry.name);
+    const allowedSubs = ALLOWED_WORKTREE_PARENTS.get(entry.name);
+
+    if (allowedSubs && !entry.isSymbolicLink() && entry.isDirectory()) {
+      // Protect every sibling inside `.t3` / `.codex` except the explicitly allowed worktree roots.
+      let subEntries = [];
+      try {
+        subEntries = readdirSync(full, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const sub of subEntries) {
+        if (allowedSubs.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
+        addIfSpecific(join(full, sub.name));
+      }
+      continue;
+    }
+
+    addIfSpecific(full);
+  }
+
+  return roots;
+}
+
+/**
  * Validate a local path for upload or download against:
- * - Any dot-entry directly under home (`~/.*`, covering all `~/.ssh`, `~/.config/*`,
- *   shell rc/env files, `~/.kaggle`, `~/.wandb`, `~/.cargo`, `~/.cursor`, etc.)
+ * - Any dot-entry directly under home (`~/.*`, checked on BOTH raw resolved path and
+ *   canonical path, plus resolved targets of actual `~/.*` entries for symlinked dotfiles
+ *   and hardlinks), with explicit narrow exceptions for `~/.t3/worktrees/*`,
+ *   `~/.t3/scratch/*`, and `~/.codex/worktrees/*`
  * - All of `~/Library` (Keychains, LaunchAgents, Application Support, Messages, etc.)
  * - System roots (`/etc`, `/System`, `/usr`, `/bin`, `/sbin`, `/Library`) and `SKILL_ROOT`
  * - Existing/dangling symlinks, case-insensitive variants, and `(dev, ino)` aliases
@@ -841,6 +931,7 @@ export function assertSafeLocalPath(
     join(homeCanonical, ".config"),
     join(homeCanonical, ".ssh"),
     join(homeCanonical, "Library"),
+    ...collectHomeDotSensitiveRoots(homeCanonical),
     skillRootCanonical,
     "/etc",
     "/private/etc",
@@ -863,11 +954,20 @@ export function assertSafeLocalPath(
 
   checkNotRootOrHome(targetCanonical, direction === "upload" ? "上传" : "下载到");
 
-  // Deny any dot-entry directly under home (`~/.*`).
-  if (isHomeDotEntry(targetCanonical, homeCanonical)) {
+  // Deny any dot-entry directly under home (`~/.*`) on BOTH raw resolved path (catches
+  // symlinked dotfiles like `~/.aws -> ~/dotfiles/aws`) AND canonical path (catches
+  // symlinks inside workspaces pointing into `~/.*`), except strict children of allowed
+  // agent worktree roots (`~/.t3/worktrees/*`, `~/.t3/scratch/*`, `~/.codex/worktrees/*`).
+  const inAllowedWorktree = isInsideAllowedWorktreeRoot(targetCanonical, homeCanonical);
+  if (
+    !inAllowedWorktree &&
+    (isHomeDotEntry(targetCanonical, homeCanonical) ||
+      isHomeDotEntry(targetRawResolved, home) ||
+      isHomeDotEntry(targetRawResolved, homeCanonical))
+  ) {
     throw new PolicyError(
-      `安全护栏已拦截访问主目录隐藏路径：${targetCanonical}`,
-      "禁止将主目录下的隐藏文件/配置目录（~/.*）上传到远端实例或被远端下载覆盖。",
+      `安全护栏已拦截访问主目录隐藏路径：${targetRawResolved}`,
+      "禁止将主目录下的隐藏文件/配置目录（~/.*）上传到远端实例或被远端下载覆盖（仅放行 ~/.t3/worktrees/*、~/.t3/scratch/* 与 ~/.codex/worktrees/* 内的工作区）。",
     );
   }
 
@@ -882,9 +982,17 @@ export function assertSafeLocalPath(
     );
   }
 
+  const dedupedSensitiveCanonical = [];
+  const seenSens = new Set();
   for (const sensitive of sensitiveRoots) {
     const sensCanonical = resolveCanonicalPath(sensitive);
+    const key = normalizeComparePath(sensCanonical);
+    if (seenSens.has(key)) continue;
+    seenSens.add(key);
+    dedupedSensitiveCanonical.push(sensCanonical);
+  }
 
+  for (const sensCanonical of dedupedSensitiveCanonical) {
     // 1. Direct or nested match (case-folded on macOS/Windows).
     if (isSameOrInsidePath(targetCanonical, sensCanonical)) {
       throw new PolicyError(
@@ -893,7 +1001,8 @@ export function assertSafeLocalPath(
       );
     }
 
-    // 2. Device/inode match against target or any ancestor of target (target is inside sensitive).
+    // 2. Device/inode match against target or any ancestor of target (target is inside sensitive
+    //    or hardlinked directly to a sensitive dotfile).
     const sensInfo = tryStatDevIno(sensCanonical);
     if (sensInfo) {
       if (targetAncestors.some((a) => a.dev === sensInfo.dev && a.ino === sensInfo.ino)) {
@@ -925,21 +1034,26 @@ export function assertSafeLocalPath(
   // 4. Downloads MUST stay inside a safe current working directory and cannot target an existing file.
   if (direction === "download") {
     checkNotRootOrHome(cwdCanonical, "在危险工作目录下下载到");
-    if (isHomeDotEntry(cwdCanonical, homeCanonical)) {
+    const cwdInAllowedWorktree = isInsideAllowedWorktreeRoot(cwdCanonical, homeCanonical);
+    if (!cwdInAllowedWorktree && isHomeDotEntry(cwdCanonical, homeCanonical)) {
       throw new PolicyError(
         `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于主目录隐藏路径（~/.*）内。`,
-        "请先切换到独立的项目工作目录后再执行下载。",
+        "请先切换到独立的项目工作目录后再执行下载（仅放行 ~/.t3/worktrees/*、~/.t3/scratch/* 与 ~/.codex/worktrees/*）。",
       );
     }
     const cwdAncestors = ancestorDevInos(cwdCanonical);
-    for (const sensitive of sensitiveRoots) {
-      const sensCanonical = resolveCanonicalPath(sensitive);
-      // Note: do NOT reject a cwd merely because it is an ancestor of SKILL_ROOT
-      // (e.g., ~/Desktop/codeworkspace downloading to ./projA/outputs). Target check #3
-      // already blocks downloading to `.` or any ancestor/child of SKILL_ROOT itself.
-      if (isSameOrInsidePath(cwdCanonical, sensCanonical)) {
+    const skillNorm = normalizeComparePath(skillRootCanonical);
+    for (const sensCanonical of dedupedSensitiveCanonical) {
+      const isSkillRoot = normalizeComparePath(sensCanonical) === skillNorm;
+      // Only exempt SKILL_ROOT from the cwd ancestor check (so `~/Desktop/codeworkspace`
+      // can download into `./projA/outputs`). Every other sensitive root (e.g. parent of
+      // home, or `~/dotfiles` containing symlinked `~/.aws`) still blocks ancestor cwds.
+      if (
+        isSameOrInsidePath(cwdCanonical, sensCanonical) ||
+        (!isSkillRoot && isStrictAncestorPath(cwdCanonical, sensCanonical))
+      ) {
         throw new PolicyError(
-          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于敏感路径或 Skill 目录内。`,
+          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于或包含敏感路径/Skill 目录。`,
           "请先切换到独立的项目工作目录后再执行下载。",
         );
       }
@@ -1016,7 +1130,14 @@ export function validatePersistedQueueJob(
   const matched = [];
   for (const entry of entries) {
     if (entry.name === "partials" || !QUEUE_NAMESPACE_PATTERN.test(entry.name)) continue;
-    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    // Fail closed if ANY namespace directory is a symlink (defeats decoy-record bypass).
+    if (entry.isSymbolicLink()) {
+      throw new PolicyError(
+        `安全护栏已拦截：传输队列命名空间目录 ${join(transfersRoot, entry.name)} 不能是符号链接。`,
+        "请检查并清理 ~/.config/autodl-cli/transfers 目录中的异常符号链接。",
+      );
+    }
+    if (!entry.isDirectory()) continue;
 
     const recordPath = join(transfersRoot, entry.name, `${jobId}.json`);
     let lst;

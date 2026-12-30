@@ -310,10 +310,16 @@ async function handleAuth(rest) {
     } else {
       location = writeFileToken(token);
       storage = "file";
-      if (forceFile && checkFileTokenShadowed()) {
-        shadowedByKeychain = true;
-        warning =
-          "警告：检测到 macOS Keychain 中已存在 Token；运行时 Keychain 优先级高于文件，本次写入的文件 Token 不会生效。请先运行 `auth clear` 清除 Keychain，或去掉 `--file` 直接更新 Keychain。";
+      if (forceFile) {
+        try {
+          if (checkFileTokenShadowed()) {
+            shadowedByKeychain = true;
+            warning =
+              "警告：检测到 macOS Keychain 中已存在 Token；运行时 Keychain 优先级高于文件，本次写入的文件 Token 不会生效。请先运行 `auth clear` 清除 Keychain，或去掉 `--file` 直接更新 Keychain。";
+          }
+        } catch (kcErr) {
+          warning = `警告：文件 Token 已保存，但无法检查 macOS Keychain 状态（${kcErr.message}）；若 Keychain 中已有条目可能会遮蔽本次文件配置。`;
+        }
       }
     }
 
@@ -339,8 +345,25 @@ async function handleAuth(rest) {
   if (action === "clear") {
     const flags = parseSimpleLocalFlags(restFlags, new Set(["--json"]), "auth clear");
     const wantsJson = flags.has("--json");
-    const clearedKeychain = deleteKeychainToken();
+    let clearedKeychain = false;
+    let keychainError = null;
+    try {
+      clearedKeychain = deleteKeychainToken();
+    } catch (err) {
+      keychainError = err instanceof Error ? err.message : String(err);
+    }
     const clearedFile = deleteFileToken();
+
+    if (keychainError) {
+      throw new PolicyError(
+        clearedFile
+          ? `已删除文件 Token，但清除 macOS Keychain 失败：${keychainError}`
+          : `清除 macOS Keychain 失败：${keychainError}`,
+        "请解锁 macOS Keychain 后重新运行 `auth clear`。",
+        { code: "GENERIC", exitCode: EXIT_CODE.GENERIC },
+      );
+    }
+
     emitOutput(
       wantsJson,
       { cleared: clearedKeychain || clearedFile, clearedKeychain, clearedFile },
@@ -436,7 +459,7 @@ async function main() {
     const runResult = await spawnForwardedChildDetailed(
       upstream.command,
       [...upstream.prefixArgs, ...decision.forwardArgs],
-      { env: childEnv, stdio: "inherit" },
+      { env: childEnv },
     );
 
     const isBillingCmd =

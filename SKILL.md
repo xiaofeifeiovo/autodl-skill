@@ -44,7 +44,7 @@ description: >-
        3. 确认之后不再复用该实例（若用户本轮未事先明确授权「下载完就释放」，执行释放前须先向用户确认一次）；
        4. 先执行 `stop <id> --json` 并**等待 `ls --json` 确认 `status` 严格变为 `"shutdown"`**（代码层禁止 `rm --force`），随后再执行有条件释放：`rm <id> --confirm-downloaded --confirm-no-reuse --yes --json`。
 5. **安全传文件与开机约束**：
-   - **`pull` 与 `run --pull` / `--pull-to` 已被代码护栏禁用**（上游实现缺少 SFTP 文件名路径穿越校验）。下载远端文件/目录**一律使用** `queue add <id> <remote> <local> --download --checksum --wait --json`；下载目标必须位于当前项目工作目录内（禁止指向主目录、`/`、敏感目录或 `<SKILL_ROOT>`）。
+   - **`pull` 与 `run --pull` / `--pull-to` 已被代码护栏禁用**（上游实现缺少 SFTP 文件名路径穿越校验）。下载远端文件/目录**一律使用** `queue add <id> <remote> <local> --download --checksum --wait --json`；下载目标必须位于当前项目工作目录内（禁止指向主目录、`/`、敏感路径、`~/.*` 或 `<SKILL_ROOT>`；为兼容 T3 Code / Codex 工作区，仅放行 `~/.t3/worktrees/*`、`~/.t3/scratch/*` 与 `~/.codex/worktrees/*` 内的具体项目目录）。
    - 不要在 `exec`/`push`/`files` 上加 `--start`（已拦截，因不带 TTL）；需开机请先征得用户确认后执行 `start <id> --ttl 2h --wait --confirm-billing --json`。
    - 远程递归删除（`files rm`）已由代码护栏禁止。
    - 代码与大文件统一放数据盘 `/root/autodl-tmp/`（系统盘 `/root` 仅 30 GB）。

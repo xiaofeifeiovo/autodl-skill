@@ -32,11 +32,13 @@ export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
     };
   }
 
+  let skillRootReal;
   let nodeModulesReal;
   let pkgDirReal;
   let pkgJsonReal;
   let cliReal;
   try {
+    skillRootReal = realpathSync(skillRoot);
     nodeModulesReal = realpathSync(nodeModulesDir);
     pkgDirReal = realpathSync(pkgDir);
     pkgJsonReal = realpathSync(pkgJsonPath);
@@ -49,6 +51,7 @@ export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
   }
 
   if (
+    !isWithin(nodeModulesReal, skillRootReal) ||
     !isWithin(pkgDirReal, nodeModulesReal) ||
     !isWithin(pkgJsonReal, pkgDirReal) ||
     !isWithin(cliReal, pkgDirReal)
