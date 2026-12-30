@@ -50,6 +50,8 @@ node scripts/autodl-safe.mjs doctor
 
 ## 测试与致谢
 
+如需本地验证安全护栏（纯离线运行，不联网、不产生费用）：
+
 ```bash
 npm test
 ```
