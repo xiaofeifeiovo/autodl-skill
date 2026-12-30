@@ -32,7 +32,11 @@ import {
   PolicyError,
   policyFilePath,
 } from "./lib/policy.mjs";
-import { emitRetryResult, printRetryCreateHelp, runRetryCreate } from "./lib/retry.mjs";
+import {
+  emitRetryResultAsync,
+  printRetryCreateHelp,
+  runRetryCreate,
+} from "./lib/retry.mjs";
 import { spawnForwardedChildDetailed } from "./lib/runner.mjs";
 
 const PKG = JSON.parse(readFileSync(join(SKILL_ROOT, "package.json"), "utf8"));
@@ -475,7 +479,11 @@ async function main() {
         emitFinalOutput: true,
       });
       if (!retryResult.emitted) {
-        emitRetryResult(decision.wantsJson, retryResult);
+        await emitRetryResultAsync(decision.wantsJson, retryResult);
+      }
+      if (retryResult.stderrBackpressured || (process.stderr.writableLength ?? 0) > 0) {
+        // Avoid hanging the Node event loop on an undrained stderr pipe after stdout flushed.
+        process.exit(retryResult.exitCode);
       }
       process.exitCode = retryResult.exitCode;
       return;

@@ -942,10 +942,32 @@ function isInsideAllowedWorktreeRoot(candidateCanonical, homeCanonical) {
 }
 
 /**
- * High-value dot-directories scanned first during bounded nested symlink/hardlink checks
- * (covers common GNU Stow layouts like `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`
- * and `~/.config/gh -> ~/dotfiles/gh`, plus hardlinks to nested credentials).
+ * Credential/config dot-directories scanned recursively (up to depth 4) for GNU Stow
+ * symlinks (e.g. `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`, `~/.config/gh -> ~/dotfiles/gh`)
+ * and hardlinks to nested credential files (including `~/.config/gcloud/legacy_credentials/<acct>/adc.json`).
+ *
+ * Non-credential dot-directories such as `~/.local/bin` and agent skill registries
+ * (`~/.cursor/skills`, `~/.codex/skills`, `~/.claude/skills`, etc.) are deliberately NOT
+ * reverse-followed into user workspaces, while direct access to `~/.*` remains blocked.
  */
+const CREDENTIAL_NESTED_DOT_DIRS = new Set([
+  ".ssh",
+  ".config",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".cargo",
+  ".azure",
+  ".kaggle",
+  ".wandb",
+  ".huggingface",
+  ".npm",
+  ".git",
+  ".1password",
+  ".password-store",
+]);
+
 const PRIORITY_DOT_DIRS = [
   ".ssh",
   ".config",
@@ -957,39 +979,73 @@ const PRIORITY_DOT_DIRS = [
   ".azure",
   ".kaggle",
   ".wandb",
+  ".huggingface",
+  ".cache",
+  ".npm",
+  ".git",
+  ".1password",
+  ".password-store",
+];
+
+const PRIORITY_CONFIG_SUBDIRS = new Set([
+  "gcloud",
+  "gh",
+  "git",
+  "op",
+  "rclone",
+  "autodl-safe",
+  "autodl-cli",
+  "fish",
+  "hub",
+  "helm",
+  "pip",
+  "uv",
+  "huggingface",
+  "wandb",
+  "kaggle",
+]);
+
+const SKIP_NESTED_SUBDIRS = new Map([
+  [".npm", new Set(["_cacache", "_logs", "_npx"])],
+  [
+    ".config",
+    new Set([
+      "Code",
+      "Cursor",
+      "chromium",
+      "google-chrome",
+      "BraveSoftware",
+      "Electron",
+      "discord",
+      "Slack",
+      "obsidian",
+    ]),
+  ],
+]);
+
+/** Narrow credential subtrees inside otherwise non-credential dot-directories. */
+const NESTED_CREDENTIAL_SUBPATHS = new Map([[".cache", ["huggingface"]]]);
+
+/** Agent dot-directories where only top-level regular files are checked for hardlinks (never skills/ symlinks). */
+const AGENT_TOPLEVEL_FILE_HARDLINK_DIRS = new Set([
   ".claude",
   ".codex",
   ".gemini",
+  ".cursor",
   ".t3",
-  ".huggingface",
-  ".npm",
-  ".local",
-  ".cache",
-];
-
-const SKIP_NESTED_SCAN_DIRS = new Set([".Trash"]);
-const SKIP_NESTED_SUBDIRS = new Map([
-  [".npm", new Set(["_cacache", "_logs", "_npx"])],
-  [".cache", new Set(["pip", "yarn", "Homebrew", "uv", "pnpm", "node-gyp", "typescript"])],
-  // Agent skill symlink registries point to user project repos (not credentials);
-  // skipping them prevents symlinked skills from falsely blocking unrelated workspaces
-  // while keeping `~/.codex/auth.json`, `~/.claude/*`, and `SKILL_ROOT` protected.
-  [".codex", new Set(["skills"])],
-  [".claude", new Set(["skills"])],
-  [".gemini", new Set(["skills"])],
-  [".agents", new Set(["skills"])],
 ]);
-const NESTED_SCAN_MAX_DEPTH = 2;
+
+const NESTED_SCAN_MAX_DEPTH = 4;
 const NESTED_SCAN_PER_DIR_LIMIT = 500;
 const NESTED_SCAN_TOTAL_LIMIT = 4_000;
 
 /**
  * Enumerate real `~/.*` entries in `homeCanonical` and resolve each one so that
  * symlinked dotfiles (e.g., `~/.aws -> ~/dotfiles/aws`, `~/.zshrc -> ~/dotfiles/zshrc`),
- * nested stow symlinks (e.g., `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`,
- * `~/.config/gh -> ~/dotfiles/gh`), and hardlinked dotfiles/credentials (including nested
- * files with `nlink > 1`) are protected by canonical path, ancestor (`~/dotfiles`), and
- * `(dev, ino)` checks.
+ * nested stow symlinks in credential dirs (e.g., `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`,
+ * `~/.config/gh -> ~/dotfiles/gh`), and hardlinked credentials (up to depth 4 inside
+ * credential dirs such as `~/.config/gcloud/legacy_credentials/<acct>/adc.json`) are
+ * protected by canonical path, ancestor (`~/dotfiles`), and `(dev, ino)` checks.
  */
 function collectHomeDotSensitiveRoots(homeCanonical) {
   const roots = [];
@@ -1055,6 +1111,14 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       return;
     }
 
+    if (depth === 1 && topDotName === ".config") {
+      children.sort((a, b) => {
+        const pa = PRIORITY_CONFIG_SUBDIRS.has(a.name) ? 0 : 1;
+        const pb = PRIORITY_CONFIG_SUBDIRS.has(b.name) ? 0 : 1;
+        return pa - pb || a.name.localeCompare(b.name);
+      });
+    }
+
     const limit = Math.min(children.length, NESTED_SCAN_PER_DIR_LIMIT);
     for (let i = 0; i < limit; i++) {
       if (scannedCount >= NESTED_SCAN_TOTAL_LIMIT) break;
@@ -1066,7 +1130,7 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       scannedCount++;
 
       if (child.isSymbolicLink()) {
-        // Protect stow / dotfile symlink targets (and their ancestors like `~/dotfiles`).
+        // Protect stow / dotfile symlink targets inside credential/config dirs (and their ancestors).
         const targetCanon = addIfSpecific(childPath);
         if (depth < NESTED_SCAN_MAX_DEPTH && targetCanon) {
           const targetStat = tryStatDevIno(targetCanon);
@@ -1098,13 +1162,34 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
     }
   };
 
+  const scanTopLevelHardlinkedFiles = (dirPath, allowedSubs = null) => {
+    let subEntries;
+    try {
+      subEntries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const sub of subEntries) {
+      if (allowedSubs?.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
+      if (!sub.isFile()) continue;
+      const subPath = join(dirPath, sub.name);
+      try {
+        if (lstatSync(subPath).nlink > 1) {
+          addIfSpecific(subPath);
+        }
+      } catch {
+        // Ignore unreadable/vanished entries.
+      }
+    }
+  };
+
   for (const entry of dotEntries) {
     const full = join(homeCanonical, entry.name);
     const allowedSubs = ALLOWED_WORKTREE_PARENTS.get(entry.name);
-    const skipSubs = SKIP_NESTED_SUBDIRS.get(entry.name) ?? null;
 
     if (allowedSubs && !entry.isSymbolicLink() && entry.isDirectory()) {
-      // Protect every sibling inside `.t3` / `.codex` except the explicitly allowed worktree roots.
+      // Protect every sibling inside `.t3` / `.codex` except the explicitly allowed worktree roots
+      // without reverse-following nested skill/plugin symlinks into user workspaces.
       let subEntries = [];
       try {
         subEntries = readdirSync(full, { withFileTypes: true });
@@ -1113,20 +1198,35 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       }
       for (const sub of subEntries) {
         if (allowedSubs.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
-        const subPath = join(full, sub.name);
-        const subCanon = addIfSpecific(subPath);
-        if (skipSubs?.has(sub.name)) continue;
-        if (subCanon && (sub.isDirectory() || (sub.isSymbolicLink() && tryStatDevIno(subCanon)?.isDirectory))) {
-          scanNestedDotDir(subCanon, entry.name, 2, null);
-        }
+        addIfSpecific(join(full, sub.name));
       }
       continue;
     }
 
     const topCanon = addIfSpecific(full);
-    if (SKIP_NESTED_SCAN_DIRS.has(entry.name)) continue;
-    if (topCanon && (entry.isDirectory() || (entry.isSymbolicLink() && tryStatDevIno(topCanon)?.isDirectory))) {
-      scanNestedDotDir(topCanon, entry.name, 1, skipSubs);
+    if (!topCanon) continue;
+
+    if (
+      CREDENTIAL_NESTED_DOT_DIRS.has(entry.name) &&
+      (entry.isDirectory() || (entry.isSymbolicLink() && tryStatDevIno(topCanon)?.isDirectory))
+    ) {
+      scanNestedDotDir(topCanon, entry.name, 1, SKIP_NESTED_SUBDIRS.get(entry.name) ?? null);
+      continue;
+    }
+
+    const narrowSubpaths = NESTED_CREDENTIAL_SUBPATHS.get(entry.name);
+    if (narrowSubpaths) {
+      for (const subName of narrowSubpaths) {
+        const subPath = join(topCanon, subName);
+        if (tryStatDevIno(subPath)?.isDirectory) {
+          scanNestedDotDir(subPath, entry.name, 1, null);
+        }
+      }
+      continue;
+    }
+
+    if (AGENT_TOPLEVEL_FILE_HARDLINK_DIRS.has(entry.name) && !entry.isSymbolicLink() && entry.isDirectory()) {
+      scanTopLevelHardlinkedFiles(topCanon, allowedSubs);
     }
   }
 
@@ -2017,6 +2117,7 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
   const effectiveTtl = subParsed.get("--ttl") ?? policy.defaultTtl;
   const ttlSeconds = parseDurationSeconds(effectiveTtl);
   const instanceName = subParsed.has("--name") ? subParsed.get("--name") : null;
+  const gpuNum = subParsed.has("--num") ? Number(subParsed.get("--num")) : 1;
 
   return {
     commandKey: "retry-create",
@@ -2039,6 +2140,7 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
       childGlobalArgs,
       ttlSeconds,
       name: instanceName,
+      gpuNum,
     },
   };
 }

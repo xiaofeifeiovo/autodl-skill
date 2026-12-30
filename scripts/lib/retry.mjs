@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
-import { DEFAULT_POLICY, EXIT_CODE, evaluatePolicy } from "./policy.mjs";
+import { DEFAULT_POLICY, EXIT_CODE, evaluatePolicy, resolveKnownGpuSpec } from "./policy.mjs";
 
 export const NON_NO_STOCK_HINT =
   "建卡返回非 NO_STOCK 错误，已立即中止重试以防重复开卡；请先运行 ls --json 检查是否已有新创建的实例。";
@@ -31,6 +31,20 @@ export const CONFIRMED_STOPPED_STATUSES = new Set([
   "releasing",
 ]);
 
+/**
+ * Deterministic pre-allocation rejection codes where the server definitely did NOT create
+ * an instance — never run orphan `ls` diff on these outcomes.
+ */
+const DETERMINISTIC_NO_CREATE_CODES = new Set([
+  "NO_STOCK",
+  "INSUFFICIENT_BALANCE",
+  "AUTH_INVALID",
+  "AUTH_MISSING",
+  "USAGE",
+  "GUARD_BLOCKED",
+  "NOT_FOUND",
+]);
+
 const DEFAULT_CANDIDATE_GAP_MS = 1_000;
 const DEFAULT_WAIT_POLL_MS = 5_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60_000;
@@ -41,6 +55,7 @@ const DEFAULT_KILL_ESCALATION_MS = 2_000;
 const DEFAULT_CLEANUP_COMMAND_TIMEOUT_MS = 20_000;
 const DEFAULT_CLEANUP_POLL_MS = 3_000;
 const DEFAULT_CLEANUP_TIMEOUT_MS = 180_000; // 3 minutes bounded boot-aware cleanup
+const DEFAULT_STREAM_WRITE_TIMEOUT_MS = 1_500;
 const MAX_CAPTURED_BYTES = 4 * 1024 * 1024;
 const STATE_LOCK_STALE_MS = 2_000;
 const STATE_LOCK_RETRY_MS = 10;
@@ -271,49 +286,92 @@ export function restoreTtlLedgerEntry({
 /**
  * Write text to a stream and confirm asynchronously whether the kernel/stream accepted
  * it (catching async `EPIPE` / `EIO` from closed pipes that arrive on the write callback
- * or next tick, even when `stream.destroyed` stays `false`).
+ * or next tick, even when `stream.destroyed` stays `false`), while NEVER hanging on a
+ * full/undrained pipe (`timeoutMs`) or blocking an `abortSignal`.
+ *
+ * Returns `{ ok: boolean, timedOut?: boolean, aborted?: boolean }`:
+ * - Broken pipe (`EPIPE`/`EIO` or stream closed/destroyed): `{ ok: false }`
+ * - Slow/full pipe hitting `timeoutMs`: `{ ok: true, timedOut: true }` (alive, NOT lost!)
+ * - `abortSignal` fired while write was pending: `{ ok: true, aborted: true }`
  */
-export async function writeStreamChecked(stream, text, { isDead = false } = {}) {
+export async function writeStreamChecked(
+  stream,
+  text,
+  {
+    isDead = false,
+    signal = undefined,
+    timeoutMs = DEFAULT_STREAM_WRITE_TIMEOUT_MS,
+  } = {},
+) {
   if (!stream || isDead || stream.destroyed || stream.writableEnded || stream.writableErrored) {
-    return false;
+    return { ok: false };
   }
 
   return await new Promise((resolveWrite) => {
     let settled = false;
     let sawError = false;
+    let timer = null;
     const hasEvents = typeof stream.on === "function" && typeof stream.off === "function";
 
-    const finish = (ok) => {
+    const finish = (outcome) => {
       if (settled) return;
       settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (hasEvents) {
+        // Node emits the stream `"error"` event AFTER invoking `write(chunk, cb)` with EPIPE.
+        // Keep a swallow listener through the next turn so that late `"error"` event never
+        // crashes the process with exit code 1 after `detachHandlers()` has run.
+        const swallowLate = () => {};
+        stream.on("error", swallowLate);
         stream.off("error", onErr);
         stream.off("close", onClose);
+        setImmediate(() => {
+          stream.off("error", swallowLate);
+        });
       }
-      resolveWrite(ok);
+      signal?.removeEventListener("abort", onAbort);
+      resolveWrite(outcome);
     };
 
     const onErr = () => {
       sawError = true;
-      finish(false);
+      finish({ ok: false });
     };
     const onClose = () => {
       sawError = true;
-      finish(false);
+      finish({ ok: false });
+    };
+    const onAbort = () => {
+      finish({ ok: !sawError, aborted: true });
     };
 
     if (hasEvents) {
       stream.on("error", onErr);
       stream.on("close", onClose);
     }
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish({ ok: !sawError && !stream.destroyed && !stream.writableErrored, timedOut: true });
+      }, timeoutMs);
+    }
 
     const onWriteDone = (err) => {
       if (err || sawError || stream.destroyed || stream.writableErrored) {
-        finish(false);
+        finish({ ok: false });
         return;
       }
       setImmediate(() => {
-        finish(!sawError && !stream.destroyed && !stream.writableErrored);
+        finish({ ok: !sawError && !stream.destroyed && !stream.writableErrored });
       });
     };
 
@@ -328,11 +386,11 @@ export async function writeStreamChecked(stream, text, { isDead = false } = {}) 
       } else {
         stream.write(text);
         setImmediate(() => {
-          finish(!sawError && !stream.destroyed && !stream.writableErrored);
+          finish({ ok: !sawError && !stream.destroyed && !stream.writableErrored });
         });
       }
     } catch {
-      finish(false);
+      finish({ ok: false });
     }
   });
 }
@@ -641,11 +699,23 @@ export function emitRetryResult(
   }
 
   if (wantsJson) {
-    safeWrite(
-      stdout,
-      result.outputDead?.stdout,
-      `${JSON.stringify({ ok: false, error: result.error }, null, 2)}\n`,
-    );
+    if (!result.outputDead?.stdout) {
+      safeWrite(
+        stdout,
+        false,
+        `${JSON.stringify({ ok: false, error: result.error }, null, 2)}\n`,
+      );
+      return;
+    }
+    // Low 4: when stdout is lost in --json mode, still surface the final error/cleanup
+    // summary to stderr if stderr remains open.
+    if (!result.outputDead?.stderr) {
+      safeWrite(
+        stderr,
+        false,
+        `${JSON.stringify({ ok: false, error: result.error }, null, 2)}\n`,
+      );
+    }
     return;
   }
 
@@ -654,6 +724,50 @@ export function emitRetryResult(
     lines.push(`  ${result.error.hint}`);
   }
   safeWrite(stderr, result.outputDead?.stderr, `${lines.join("\n")}\n`);
+}
+
+/**
+ * Async variant of `emitRetryResult` that awaits bounded delivery to `stdout`/`stderr`
+ * without ever hanging on a full/undrained pipe.
+ */
+export async function emitRetryResultAsync(
+  wantsJson,
+  result,
+  {
+    stdout = process.stdout,
+    stderr = process.stderr,
+    timeoutMs = DEFAULT_STREAM_WRITE_TIMEOUT_MS,
+  } = {},
+) {
+  if (result.ok) {
+    if (!result.outputDead?.stdout) {
+      await writeStreamChecked(stdout, formatRetrySuccessOutput(wantsJson, result.data), {
+        isDead: Boolean(result.outputDead?.stdout),
+        timeoutMs,
+      });
+    }
+    return;
+  }
+
+  if (wantsJson) {
+    const payload = `${JSON.stringify({ ok: false, error: result.error }, null, 2)}\n`;
+    if (!result.outputDead?.stdout) {
+      const outRes = await writeStreamChecked(stdout, payload, { isDead: false, timeoutMs });
+      if (outRes.ok) return;
+    }
+    if (!result.outputDead?.stderr && !result.stderrBackpressured) {
+      await writeStreamChecked(stderr, payload, { isDead: false, timeoutMs });
+    }
+    return;
+  }
+
+  if (!result.outputDead?.stderr && !result.stderrBackpressured) {
+    const lines = [`✖ ${result.error.message}`];
+    if (result.error.hint) {
+      lines.push(`  ${result.error.hint}`);
+    }
+    await writeStreamChecked(stderr, `${lines.join("\n")}\n`, { isDead: false, timeoutMs });
+  }
 }
 
 /**
@@ -687,6 +801,7 @@ export async function runRetryCreate(
     cleanupCommandTimeoutMs = DEFAULT_CLEANUP_COMMAND_TIMEOUT_MS,
     cleanupPollMs = DEFAULT_CLEANUP_POLL_MS,
     cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS,
+    streamWriteTimeoutMs = DEFAULT_STREAM_WRITE_TIMEOUT_MS,
     snapshotExisting = true,
     wantsJson = retryPlan.wantsJson ?? false,
     emitFinalOutput = false,
@@ -704,10 +819,31 @@ export async function runRetryCreate(
     childGlobalArgs = ["--json"],
     ttlSeconds: planTtlSeconds = null,
     name: planInstanceName = null,
+    gpuNum: planGpuNum = 1,
   } = retryPlan;
   const candidateNames = candidates.map((c) => c.gpu);
   const isVerbose = childGlobalArgs.includes("--verbose");
   const secretToken = childEnv?.AUTODL_TOKEN ?? null;
+
+  // When the user did not supply `--name`, tag this run's `create` calls with a unique
+  // per-run instance name so post-interrupt orphan `ls` diffs can unambiguously prove
+  // ownership and NEVER stop another user/agent's concurrent instance!
+  const hasUniqueRunName = !planInstanceName;
+  const effectiveRunName = planInstanceName ?? `retry-${randomUUID().slice(0, 8)}`;
+
+  const attachRunName = (forwardArgs) => {
+    if (!hasUniqueRunName) return forwardArgs;
+    if (forwardArgs.some((a) => a === "--name" || a.startsWith("--name="))) return forwardArgs;
+    const sepIdx = forwardArgs.indexOf("--");
+    if (sepIdx >= 0) {
+      return [
+        ...forwardArgs.slice(0, sepIdx),
+        `--name=${effectiveRunName}`,
+        ...forwardArgs.slice(sepIdx),
+      ];
+    }
+    return [...forwardArgs, `--name=${effectiveRunName}`];
+  };
 
   const executeCommand =
     runCommand ??
@@ -732,15 +868,27 @@ export async function runRetryCreate(
   let currentPhase = "idle";
   let stdoutDead = Boolean(stdout?.destroyed || stdout?.writableEnded || stdout?.writableErrored);
   let stderrDead = Boolean(stderr?.destroyed || stderr?.writableEnded || stderr?.writableErrored);
+  let stderrBackpressured = false;
   let duplicateNoticePrinted = false;
 
   const isAborted = () => abortController.signal.aborted;
   const getOutputDead = () => ({ stdout: stdoutDead, stderr: stderrDead });
+  const isStderrBackpressured = () =>
+    Boolean(stderrBackpressured || (stderr?.writableLength ?? 0) > 0);
+
+  const onStderrDrain = () => {
+    stderrBackpressured = false;
+  };
 
   const safeStderrWrite = (text) => {
-    if (!stderr || stderrDead || stderr.destroyed || stderr.writableEnded) return;
+    if (!stderr || stderrDead || stderrBackpressured || stderr.destroyed || stderr.writableEnded) {
+      return;
+    }
     try {
-      stderr.write(text);
+      const ok = stderr.write(text);
+      if (ok === false) {
+        stderrBackpressured = true;
+      }
     } catch {
       onOutputLost("stderr");
     }
@@ -752,16 +900,28 @@ export async function runRetryCreate(
 
   /**
    * Async progress write that confirms stderr accepted the line (catching async EPIPE
-   * from a broken pipe that arrived during sleep BEFORE we spawn another `create`).
+   * from a broken pipe that arrived during sleep BEFORE we spawn another `create`),
+   * while racing against `abortController.signal` and `streamWriteTimeoutMs` so a full
+   * undrained 64 KiB pipe NEVER hangs the wrapper or blocks SIGTERM/SIGINT!
    */
   const logProgressAsync = async (line) => {
     if (!stderr) return true;
-    const ok = await writeStreamChecked(stderr, `${line}\n`, { isDead: stderrDead });
-    if (!ok) {
+    if (stderrDead) return false;
+    if (stderrBackpressured) return !isAborted();
+    const res = await writeStreamChecked(stderr, `${line}\n`, {
+      isDead: stderrDead,
+      signal: abortController.signal,
+      timeoutMs: streamWriteTimeoutMs,
+    });
+    if (!res.ok) {
       onOutputLost("stderr");
       return false;
     }
-    return true;
+    if (res.timedOut) {
+      // Pipe buffer is full (slow/undrained reader), NOT broken — mark backpressured until drain.
+      stderrBackpressured = true;
+    }
+    return !isAborted();
   };
 
   const mirrorVerboseStderr = (res) => {
@@ -825,6 +985,7 @@ export async function runRetryCreate(
   stdout?.on("close", onStdoutLost);
   stderr?.on("error", onStderrLost);
   stderr?.on("close", onStderrLost);
+  stderr?.on("drain", onStderrDrain);
 
   if (abortSignal) {
     if (abortSignal.aborted) {
@@ -842,6 +1003,7 @@ export async function runRetryCreate(
     stdout?.off("close", onStdoutLost);
     stderr?.off("error", onStderrLost);
     stderr?.off("close", onStderrLost);
+    stderr?.off("drain", onStderrDrain);
     abortSignal?.removeEventListener("abort", onExternalAbort);
   };
 
@@ -863,16 +1025,27 @@ export async function runRetryCreate(
   const buildInterruptedNoInstance = ({
     inFlightUncertain = false,
     orphanCheckAttempted = false,
+    ambiguousOrphanCandidates = [],
   } = {}) => {
     const elapsedMs = Math.max(0, now() - startedAt);
     if (inFlightUncertain) {
+      const hasAmbiguous = ambiguousOrphanCandidates.length > 0;
+      const candidateSummary = hasAmbiguous
+        ? ambiguousOrphanCandidates
+            .map((c) => `${c.uuid}${c.gpuSpec ? `(${c.gpuSpec}×${c.gpuNum ?? 1})` : ""}`)
+            .join(", ")
+        : "";
       return {
         ok: false,
         exitCode: interruptExitCode,
         error: {
           code: "INTERRUPTED",
-          message: `retry-create 在建卡请求进行中被 ${interruptReason} 中断，无法确认远端是否已创建实例。`,
-          hint: "请立即运行 `ls --json` 检查是否有新创建的实例，如有请执行 `stop <id> --json` 直至状态为 shutdown。",
+          message: hasAmbiguous
+            ? `retry-create 在建卡请求进行中被 ${interruptReason} 中断，检测到新出现的候选实例但无法唯一确认为本次创建（已保守跳过自动关机以避免误停其他任务）：${candidateSummary}。`
+            : `retry-create 在建卡请求进行中被 ${interruptReason} 中断，无法确认远端是否已创建实例。`,
+          hint: hasAmbiguous
+            ? `请立即运行 \`ls --json\` 核对候选实例（${candidateSummary}）是否属于本次任务，如确认是请执行 \`stop <id> --json\` 直至状态为 shutdown。`
+            : "请立即运行 `ls --json` 检查是否有新创建的实例，如有请执行 `stop <id> --json` 直至状态为 shutdown。",
           details: {
             signal: interruptReason,
             attempts,
@@ -882,9 +1055,11 @@ export async function runRetryCreate(
             abortedAfterCreate: false,
             inFlightUncertain: true,
             ...(orphanCheckAttempted ? { orphanCheckAttempted: true } : {}),
+            ...(hasAmbiguous ? { ambiguousOrphanCandidates } : {}),
           },
         },
         outputDead: getOutputDead(),
+        ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
       };
     }
     return {
@@ -904,6 +1079,7 @@ export async function runRetryCreate(
         },
       },
       outputDead: getOutputDead(),
+      ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
     };
   };
 
@@ -943,7 +1119,7 @@ export async function runRetryCreate(
    */
   const cleanupCreatedInstance = async (
     uuid,
-    { ttlSeconds = planTtlSeconds, name = planInstanceName, createdAt = now() } = {},
+    { ttlSeconds = planTtlSeconds, name = effectiveRunName, createdAt = now() } = {},
   ) => {
     currentPhase = "cleanup";
     logProgress(`⚠ 收到中断信号（${interruptReason}），正在对已创建实例 ${uuid} 执行自动关机清理…`);
@@ -1160,6 +1336,16 @@ export async function runRetryCreate(
             lastError = null;
             break;
           }
+          // Low 2: upstream `stop` calls untrackInstance() when status is "creating"/"unknown";
+          // restore the TTL ledger entry immediately so even a subsequent SIGKILL won't lose it.
+          restoreTtlLedgerEntry({
+            configDir: childEnv?.AUTODL_CONFIG_DIR,
+            uuid,
+            name,
+            ttlSeconds,
+            createdAt,
+            now,
+          });
           lastError = `stop 返回状态 "${stopOutcome.status}"（未确认关机）`;
         } else {
           lastError = stopOutcome.error ?? lastError;
@@ -1213,20 +1399,12 @@ export async function runRetryCreate(
     selectedGpu,
     {
       ttlSeconds = planTtlSeconds,
-      name = planInstanceName,
+      name = effectiveRunName,
       createdAt = now(),
       detectedViaLsDiff = false,
-      extraUuids = [],
     } = {},
   ) => {
     const cleanup = await cleanupCreatedInstance(uuid, { ttlSeconds, name, createdAt });
-    const extraCleanups = [];
-    for (const extraUuid of extraUuids) {
-      extraCleanups.push({
-        instanceUuid: extraUuid,
-        cleanup: await cleanupCreatedInstance(extraUuid, { ttlSeconds, name, createdAt }),
-      });
-    }
     const elapsedMs = Math.max(0, now() - startedAt);
     return {
       ok: false,
@@ -1249,27 +1427,81 @@ export async function runRetryCreate(
           instanceUuid: uuid,
           ...(detectedViaLsDiff ? { detectedViaLsDiff: true } : {}),
           cleanup,
-          ...(extraCleanups.length > 0 ? { extraCleanups } : {}),
         },
       },
       outputDead: getOutputDead(),
+      ...(isStderrBackpressured() ? { stderrBackpressured: true } : {}),
     };
   };
 
   /**
-   * Compare `ls --json` against pre-run snapshot to locate an instance created by an
-   * interrupted `create` request that exited without returning its UUID.
+   * Take a fresh pre-create `ls --json` snapshot so orphan diffs only see instances
+   * created during THIS specific attempt (never stale instances from 20m earlier).
    */
-  const findNewOrphanInstances = async (beforeUuids) => {
-    if (beforeUuids === null) return [];
+  const takeFreshLsSnapshot = async () => {
+    if (!snapshotExisting) return null;
+    currentPhase = "snapshot";
+    try {
+      const snapRes = await executeCommand(getLsForwardArgs(), {
+        phase: "snapshot-ls",
+        signal: abortController.signal,
+        abortMode: "immediate",
+        timeoutMs: Math.min(cleanupCommandTimeoutMs, 15_000),
+      });
+      mirrorVerboseStderr(snapRes);
+      if (isAborted()) return null;
+      const snapParsed = parseStrictJsonObject(snapRes?.stdout);
+      if (
+        snapRes?.exitCode === EXIT_CODE.OK &&
+        snapParsed?.ok === true &&
+        Array.isArray(snapParsed.data)
+      ) {
+        return new Set(
+          snapParsed.data
+            .filter((item) => item && typeof item.uuid === "string")
+            .map((item) => item.uuid.trim()),
+        );
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      currentPhase = "idle";
+    }
+  };
+
+  const normalizeInstanceSpecId = (rawSpec) => {
+    if (typeof rawSpec !== "string" || !rawSpec.trim()) return null;
+    return resolveKnownGpuSpec(rawSpec)?.id ?? rawSpec.trim().toLowerCase();
+  };
+
+  /**
+   * Compare `ls --json` against the fresh pre-attempt snapshot ONLY after an ambiguous
+   * interrupted `create` outcome (timeout, network error, crash, signal).
+   *
+   * Safety invariant (never stop another user/agent's instance):
+   * - Require exact match on GPU spec (`specId`), GPU count (`gpuNum`), AND our unique
+   *   per-run generated instance name (`hasUniqueRunName && item.name === effectiveRunName`).
+   * - Auto-stop ONLY when there is strictly 1 unambiguous exact match.
+   * - Otherwise return all newly appearing candidates as `ambiguous` so the caller can
+   *   report them WITHOUT stopping any unrelated instance.
+   */
+  const findNewOrphanMatch = async (beforeUuids, candidate) => {
+    if (beforeUuids === null) {
+      return { exactUuid: null, ambiguous: [] };
+    }
     let lsForwardArgs;
     try {
       lsForwardArgs = getLsForwardArgs();
     } catch {
-      return [];
+      return { exactUuid: null, ambiguous: [] };
     }
 
+    const expectedSpecId =
+      candidate.specId ?? normalizeInstanceSpecId(candidate.gpu);
+
     const maxProbes = 2;
+    let lastAdded = [];
     for (let probe = 0; probe < maxProbes; probe++) {
       if (probe > 0) {
         const delayMs = Math.min(cleanupPollMs, 3_000);
@@ -1287,32 +1519,71 @@ export async function runRetryCreate(
         mirrorVerboseStderr(lsRes);
         const lsParsed = parseStrictJsonObject(lsRes?.stdout);
         if (lsRes?.exitCode === EXIT_CODE.OK && lsParsed?.ok === true && Array.isArray(lsParsed.data)) {
-          const added = lsParsed.data
-            .filter(
-              (item) =>
-                item &&
-                isValidCreatedUuid(item.uuid) &&
-                !beforeUuids.has(item.uuid.trim()) &&
-                item.status !== "released" &&
-                item.status !== "releasing" &&
-                item.status !== "failed",
-            )
-            .map((item) => item.uuid.trim());
+          const added = lsParsed.data.filter(
+            (item) =>
+              item &&
+              isValidCreatedUuid(item.uuid) &&
+              !beforeUuids.has(item.uuid.trim()) &&
+              item.status !== "released" &&
+              item.status !== "releasing" &&
+              item.status !== "failed",
+          );
           if (added.length > 0) {
-            return added;
+            lastAdded = added;
+            const exact = added.filter((item) => {
+              const itemSpecId = normalizeInstanceSpecId(item.gpuSpec);
+              const specMatches = expectedSpecId != null && itemSpecId === expectedSpecId;
+              const numMatches =
+                typeof item.gpuNum === "number" && item.gpuNum === planGpuNum;
+              const nameMatches =
+                hasUniqueRunName &&
+                typeof item.name === "string" &&
+                item.name === effectiveRunName;
+              return specMatches && numMatches && nameMatches;
+            });
+
+            if (exact.length === 1) {
+              return { exactUuid: exact[0].uuid.trim(), ambiguous: [] };
+            }
+            // If we already observed new instances on probe 0 but none matched uniquely,
+            // probe once more in case ours is still landing; on final probe return ambiguous list.
+            if (probe === maxProbes - 1) {
+              return {
+                exactUuid: null,
+                ambiguous: lastAdded.map((item) => ({
+                  uuid: item.uuid.trim(),
+                  name: typeof item.name === "string" ? item.name : null,
+                  gpuSpec: typeof item.gpuSpec === "string" ? item.gpuSpec : null,
+                  gpuNum: typeof item.gpuNum === "number" ? item.gpuNum : null,
+                  status: typeof item.status === "string" ? item.status : "unknown",
+                })),
+              };
+            }
           }
         }
       } catch {
         // Ignore transient probe errors.
       }
     }
-    return [];
+    return {
+      exactUuid: null,
+      ambiguous: lastAdded.map((item) => ({
+        uuid: item.uuid.trim(),
+        name: typeof item.name === "string" ? item.name : null,
+        gpuSpec: typeof item.gpuSpec === "string" ? item.gpuSpec : null,
+        gpuNum: typeof item.gpuNum === "number" ? item.gpuNum : null,
+        status: typeof item.status === "string" ? item.status : "unknown",
+      })),
+    };
   };
 
   /**
    * Deliver final success output (when `emitFinalOutput` is enabled) and confirm the
    * output pipe actually accepted the UUID before returning exit 0. If `stdout` is
    * broken (`EPIPE`/`EIO`), immediately stop the GPU and return exit 143 instead!
+   *
+   * Low 3: Once `ok: true` has been accepted by `stdout` (`res.ok === true`), never stop
+   * the instance we just handed off even if a signal arrived mid-flush.
    */
   const finalizeSuccess = async (uuid, selectedGpu, createData, createdAt, finalStatus) => {
     const ttlSeconds =
@@ -1324,7 +1595,7 @@ export async function runRetryCreate(
       if (!isAborted()) onOutputLost("stdout");
       return await buildInterruptedAfterCreate(uuid, selectedGpu, {
         ttlSeconds,
-        name: planInstanceName,
+        name: effectiveRunName,
         createdAt,
       });
     }
@@ -1343,12 +1614,15 @@ export async function runRetryCreate(
 
     if (emitFinalOutput) {
       const payload = formatRetrySuccessOutput(wantsJson, data);
-      const delivered = await writeStreamChecked(stdout, payload, { isDead: stdoutDead });
-      if (!delivered || isAborted()) {
+      const writeRes = await writeStreamChecked(stdout, payload, {
+        isDead: stdoutDead,
+        timeoutMs: Math.max(streamWriteTimeoutMs, 2_000),
+      });
+      if (!writeRes.ok) {
         onOutputLost("stdout");
         return await buildInterruptedAfterCreate(uuid, selectedGpu, {
           ttlSeconds,
-          name: planInstanceName,
+          name: effectiveRunName,
           createdAt,
         });
       }
@@ -1370,48 +1644,6 @@ export async function runRetryCreate(
   };
 
   try {
-    // 0. Best-effort pre-run `ls --json` snapshot so an interrupted create without a
-    // returned UUID can be diffed to locate and stop any newly created orphan instance.
-    let beforeUuids = null;
-    if (snapshotExisting) {
-      if (isAborted()) {
-        return buildInterruptedNoInstance();
-      }
-      currentPhase = "snapshot";
-      try {
-        const snapRes = await executeCommand(getLsForwardArgs(), {
-          phase: "snapshot-ls",
-          signal: abortController.signal,
-          abortMode: "immediate",
-          timeoutMs: Math.min(cleanupCommandTimeoutMs, 15_000),
-        });
-        mirrorVerboseStderr(snapRes);
-        if (isAborted()) {
-          currentPhase = "idle";
-          return buildInterruptedNoInstance();
-        }
-        const snapParsed = parseStrictJsonObject(snapRes?.stdout);
-        if (
-          snapRes?.exitCode === EXIT_CODE.OK &&
-          snapParsed?.ok === true &&
-          Array.isArray(snapParsed.data)
-        ) {
-          beforeUuids = new Set(
-            snapParsed.data
-              .filter((item) => item && typeof item.uuid === "string")
-              .map((item) => item.uuid.trim()),
-          );
-        }
-      } catch {
-        if (isAborted()) {
-          currentPhase = "idle";
-          return buildInterruptedNoInstance();
-        }
-        // Snapshot is best-effort; continue even if initial ls failed.
-      }
-      currentPhase = "idle";
-    }
-
     let created = null;
 
     // 1. Bounded stock-retry loop.
@@ -1452,7 +1684,8 @@ export async function runRetryCreate(
         }
 
         // Confirm output pipe is still alive asynchronously (catches async EPIPE from
-        // pipes closed during backoff sleep BEFORE spawning another `create`).
+        // pipes closed during backoff sleep BEFORE spawning another `create`), without
+        // hanging if stderr's pipe buffer is full.
         const progressOk = await logProgressAsync(
           `↻ 第 ${attempts} 次尝试创建实例（GPU: ${candidate.gpu}，第 ${round} 轮，已等待 ${formatElapsedMs(now() - startedAt)} / 上限 ${formatElapsedMs(maxWaitMs)}）…`,
         );
@@ -1462,11 +1695,21 @@ export async function runRetryCreate(
           return buildInterruptedNoInstance();
         }
 
+        // Refresh `ls --json` snapshot right before THIS `create` attempt so orphan diff
+        // cannot be confused by instances created minutes earlier.
+        const beforeUuids = await takeFreshLsSnapshot();
+        if (isAborted()) {
+          attempts--;
+          return buildInterruptedNoInstance();
+        }
+
+        const attemptForwardArgs = attachRunName(candidate.forwardArgs);
+
         let res;
         currentPhase = "create";
         const attemptStartedAt = now();
         try {
-          res = await executeCommand(candidate.forwardArgs, {
+          res = await executeCommand(attemptForwardArgs, {
             phase: "create",
             signal: abortController.signal,
             abortMode: "grace",
@@ -1475,17 +1718,17 @@ export async function runRetryCreate(
         } catch (err) {
           currentPhase = "idle";
           if (isAborted()) {
-            const orphans = await findNewOrphanInstances(beforeUuids);
-            if (orphans.length > 0) {
-              return await buildInterruptedAfterCreate(orphans[0], candidate.gpu, {
+            const match = await findNewOrphanMatch(beforeUuids, candidate);
+            if (match.exactUuid) {
+              return await buildInterruptedAfterCreate(match.exactUuid, candidate.gpu, {
                 createdAt: attemptStartedAt,
                 detectedViaLsDiff: true,
-                extraUuids: orphans.slice(1),
               });
             }
             return buildInterruptedNoInstance({
               inFlightUncertain: true,
               orphanCheckAttempted: beforeUuids !== null,
+              ambiguousOrphanCandidates: match.ambiguous,
             });
           }
           return {
@@ -1544,12 +1787,22 @@ export async function runRetryCreate(
 
         // 1b. Interrupt arrived during the in-flight attempt:
         // - If stdout already contains a valid UUID (even on non-zero exit / signal), clean it up!
-        // - Otherwise, if not exact NO_STOCK, diff `ls --json` against pre-run snapshot to catch orphans.
+        // - If outcome is a deterministic pre-allocation rejection (NO_STOCK, INSUFFICIENT_BALANCE,
+        //   AUTH_INVALID, USAGE, GUARD_BLOCKED, NOT_FOUND), no instance was created — skip diff!
+        // - Only for ambiguous outcomes (timeout, network error, API 5xx, crash, signal kill),
+        //   diff `ls --json` and require exact match on GPU spec, count & unique per-run name.
         const isExactNoStock =
           res?.signal == null &&
           res?.exitCode === EXIT_CODE.NO_STOCK &&
           parsed?.ok === false &&
           parsed?.error?.code === "NO_STOCK";
+
+        const isDeterministicNoCreate =
+          res?.signal == null &&
+          !res?.timedOut &&
+          parsed?.ok === false &&
+          typeof parsed?.error?.code === "string" &&
+          DETERMINISTIC_NO_CREATE_CODES.has(parsed.error.code);
 
         if (isAborted()) {
           if (parsedUuid) {
@@ -1558,18 +1811,18 @@ export async function runRetryCreate(
               createdAt: attemptStartedAt,
             });
           }
-          if (!isExactNoStock) {
-            const orphans = await findNewOrphanInstances(beforeUuids);
-            if (orphans.length > 0) {
-              return await buildInterruptedAfterCreate(orphans[0], candidate.gpu, {
+          if (!isDeterministicNoCreate) {
+            const match = await findNewOrphanMatch(beforeUuids, candidate);
+            if (match.exactUuid) {
+              return await buildInterruptedAfterCreate(match.exactUuid, candidate.gpu, {
                 createdAt: attemptStartedAt,
                 detectedViaLsDiff: true,
-                extraUuids: orphans.slice(1),
               });
             }
             return buildInterruptedNoInstance({
               inFlightUncertain: true,
               orphanCheckAttempted: beforeUuids !== null,
+              ambiguousOrphanCandidates: match.ambiguous,
             });
           }
           return buildInterruptedNoInstance({ inFlightUncertain: false });
