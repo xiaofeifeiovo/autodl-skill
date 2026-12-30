@@ -1,15 +1,15 @@
 # AutoDL Safe CLI 命令与契约参考
 
-所有命令均通过 `node <SKILL_ROOT>/scripts/autodl-safe.mjs <command> [options]` 执行，**Agent 调用时统一加 `--json`**。
+所有命令均通过 `node "<SKILL_ROOT>/scripts/autodl-safe.mjs" <command> [options]` 执行（`<SKILL_ROOT>` 为 `SKILL.md` 所在目录的带引号绝对路径），**Agent 调用时统一加 `--json`**。
 
 ## 1. 本地管理命令
 
 | 命令 | 说明 |
 |---|---|
-| `doctor --json` | 检查 Node（>=22）、上游 `@minato-aqukin/autodl-cli`、Token 配置状态与护栏策略 |
-| `policy --json` | 输出当前生效的安全护栏上限及策略文件路径（`~/.config/autodl-safe/policy.json`） |
+| `doctor --json` | 检查 Node（>=22）、锁定上游 `@minato-aqukin/autodl-cli@0.3.1`、Token 配置状态与护栏策略 |
+| `policy --json` | 输出当前生效的安全护栏上限、固定 API 地址（`https://api.autodl.com`）与策略文件路径 |
 | `auth status --json` | 检查是否已配置 Token 及来源（只显示脱敏预览 `abcd…wxyz`） |
-| `auth set` | **仅由人类在本地终端运行**：无回显输入 Token 并存入 macOS Keychain（或 `--file` 存 `0600` 文件） |
+| `auth set` | **仅由人类在本地终端运行**：无回显输入 Token 并存入 macOS Keychain（或 `--file` 存原子 `0600` 文件；macOS 下若 Keychain 已有条目会提示 `shadowedByKeychain: true`） |
 | `auth clear` | **仅由人类在本地终端运行**：清除由 `autodl-safe` 保存的 Token |
 
 ## 2. 允许转发的上游命令
@@ -18,31 +18,31 @@
 
 | 命令 | 常用参数 | 说明 |
 |---|---|---|
-| `account` | `--json` | 余额、代金券、累计消费与 `spendableYuan` |
+| `account` / `balance` | `--json` | 余额、代金券、累计消费与 `spendableYuan` |
 | `whoami` | `--json` | Token 来源与余额 |
-| `ls` | `--status running\|shutdown` | 列出账号下所有实例 |
+| `ls` / `list` | `--status running\|shutdown` | 列出账号下所有实例（用于**核验 `status === "shutdown"`**） |
 | `info <id>` | `--json` | 实例详情、单价、资源占用与脱敏后的 SSH 信息（`--show-password` 已拦截） |
 | `stock` | `--gpu <spec> --region <code...> --all` | 查询各地区弹性部署 GPU 库存（**仅供择优参考，不代表 Pro 必有货**） |
 | `gpus` | `--json` | 内置 Pro GPU 规格列表（无需 Token） |
 | `regions` | `--json` | 内置地区代码列表（无需 Token） |
-| `images` | `--base` / `--page <n>` | 私有镜像列表；加 `--base` 查看内置公共基础镜像 |
+| `images` | `--base` / `--page <n>` / `--page-size <n>` | 私有镜像列表；加 `--base` 查看内置公共基础镜像（无需 Token） |
 | `guard list` | `--json` | 查看本机 TTL 实例台账（无需 Token） |
 | `guard sweep` | `--json` | 立即关闭台账中已超过 TTL 且仍在运行的实例 |
-| `files ls <id> [remote]` | `--json` | 列出远端目录（默认 `/root/autodl-tmp`，单层不递归） |
-| `queue ls` | `--json` | 列出传输队列任务 |
+| `files ls <id> [remote]` | `--json` | 列出远端目录（默认 `/root/autodl-tmp`，单层不递归；禁止 `--start`） |
+| `queue ls` | `--json` | 列出传输队列任务及 `result.skipped`（**释放前必须检查 `result.skipped: []`**） |
 
 ### 生命周期与远程执行
 
 | 命令 | 常用参数 | 护栏行为 |
 |---|---|---|
-| `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] --wait` | 自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5` |
-| `start <id>` | `[--ttl 2h] [--start-command <cmd>] --wait` | 自动补 `--ttl` 并限制不超过 `maxTtl` |
-| `stop <id>` | `--json` | 关机并校验状态确实离开 `running`/`starting`（返回 `stopped: true/false`） |
-| `rm <id>` / `release <id>` | `--confirm-downloaded --confirm-no-reuse --yes --json` | **有条件释放（不可逆）**：须先 `stop` 处于 `shutdown` 状态；强制要求三个确认参数，禁用 `--force`（也可在 `policy.json` 设 `allowRelease: false` 彻底关闭） |
-| `exec <id> <cmd...>` | `[--cwd <dir>] [--timeout 30m] [--env K=V] [--pty]` | 禁止 `--start`；默认走 `bash -lc` 登录 shell；透传远程退出码 |
-| `run <cmd...>` | `--gpu <spec> [--sync <dir>] [--workdir <dir>] [--pull <remote>] [--pull-to <local>] [--ttl 2h] [--on-finish poweroff\|keep]` | 自动补/限制 TTL、GPU、磁盘、余额；禁止 `--on-finish release`；校验本地同步/下载路径 |
-| `deploy <repo>` | `--gpu <spec> \| --instance <id> [--branch <b >] [--dir <d>] [--setup <cmd>\|--no-setup] [--start <cmd>] [--detach] [--ttl 2h]` | 自动补/限制 TTL 等；禁止 `--git-token` 与 `--on-finish release`；隔离本机 `GITHUB_TOKEN` |
-| `guard ttl <id> <dur>` | `--json` | 重设运行中实例的 TTL（上限受 `maxTtl` 限制） |
+| `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--cuda <v>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] [--wait] [--no-stock-check] --confirm-billing` | 须先获用户确认并传 `--confirm-billing`；自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5` |
+| `start <id>` | `[--ttl 2h] [--start-command <cmd>] [--wait] --confirm-billing` | 须传 `--confirm-billing`；自动补 `--ttl` 并限制不超过 `maxTtl`；**注意检查返回的 `inInstanceTimer` 是否为 `true`** |
+| `stop <id>` | `--json` | 发起关机（**不可仅凭 `stopped: true` 结束，必须接着运行 `ls --json` 验证 `status === "shutdown"`**） |
+| `rm <id>` / `release <id>` | `--confirm-downloaded --confirm-no-reuse --yes --json` | **有条件释放（不可逆）**：须先 `stop` 并通过 `ls --json` 确认 `status === "shutdown"`；强制要求三个确认参数，禁用 `--force`（也可在 `policy.json` 设 `allowRelease: false` 彻底关闭） |
+| `exec <id> <cmd...>` | `[--cwd <dir>] [--timeout 30m] [--env=KEY=VALUE] [--pty]` | 禁止 `--start`；默认走 `bash -lc` 登录 shell；透传远程退出码（支持 `--` 后传递带 `-` 的远端参数） |
+| `run <cmd...>` | `--gpu <spec> [--sync <dir>] [--workdir <dir>] [--ttl 2h] [--on-finish poweroff\|keep] [--timeout <dur>] [--env=KEY=VALUE] --confirm-billing` | 须传 `--confirm-billing`；自动补/限制 TTL、GPU、磁盘、余额；**禁用 `--pull`/`--pull-to` 与 `--on-finish release`**；校验 `--sync` 本地路径；**结束后必须用 `ls --json` 验证 `shutdown`** |
+| `deploy <repo>` | `--gpu <spec> \| --instance <id> [--branch <b>] [--dir <d>] [--setup <cmd>\|--no-setup] [--start <cmd>] [--detach] [--no-accel] [--no-stock-check] [--ttl 2h] [--on-finish poweroff\|keep] [--env=KEY=VALUE] --confirm-billing` | 须传 `--confirm-billing`；自动补/限制 TTL 等；禁用 `--git-token` 与 `--on-finish release`；隔离本机 `GITHUB_TOKEN`；非 `--detach` 结束后须用 `ls --json` 核验 `shutdown` |
+| `guard ttl <id> <dur>` | `--json` | 重设运行中实例的 TTL（上限受 `maxTtl` 限制；延长计费须经用户确认，**并检查返回 `inInstanceTimer` 是否为 `true`**） |
 | `guard idle <id>` | `[--threshold 5] [--samples 6] [--interval 1m] [--dry-run]` | 持续采样 `nvidia-smi` GPU 利用率，闲置自动关机 |
 | `image save <id> <name>` | `--json` | 将实例系统盘保存为私有镜像（不含 `/root/autodl-tmp` 数据盘） |
 
@@ -52,19 +52,20 @@
 |---|---|
 | `files mkdir <id> <remote>` | 在实例上创建目录（禁止 `--start`） |
 | `files mv <id> <from> <to>` | 同端移动/改名，不覆盖已有目标（禁止 `--start`） |
-| `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` | **推荐用于目录下载/大文件传输**：带 `safeName` 路径安全检查、断点续传和 SHA-256 校验 |
+| `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` | **唯一允许的安全下载通道**（亦支持大文件上传）：带 `safeName` 路径安全检查、断点续传和 SHA-256 校验。注意：下载会保留 `<src>` 基名（如 `/remote/outputs` 到 `./outputs` 会写入 `./outputs/outputs`，想落盘为 `./outputs` 请传 `.`），且下载目标必须位于当前项目工作目录内；**完成后务必检查 `queue ls --json` 中 `result.skipped` 为空** |
 | `queue resume <jobId>` / `queue cancel <jobId>` / `queue resolve <jobId> <overwrite\|skip\|keep-both> [--all]` | 恢复、取消或解决队列文件冲突 |
-| `push <id> <local> [remote]` | SFTP 上传（默认目标 `/root/autodl-tmp/autodl-cli`，自动忽略 `.git`/`node_modules`/`.venv`） |
-| `pull <id> <remote> [local]` | SFTP 下载（默认 `./autodl-output`；下载不可信远端目录时优先用 `queue add --download --wait`） |
+| `push <id> <local> [remote]` | SFTP 上传（默认目标 `/root/autodl-tmp/autodl-cli`，自动忽略 `.git`/`node_modules`/`.venv`；禁止 `--start` 与敏感目录上传；多忽略规则请重复传 `--ignore=*.tmp --ignore=*.log`） |
 
-## 3. 代码层强制拦截的命令与参数
+> **多值参数规范写法**：`--env=KEY=VALUE`、`--region=westDC3`、`--ignore=*.tmp` 在重复指定时每次携带一个值（例如 `--env=HF_HOME=/root/autodl-tmp/hf --env=CUDA_VISIBLE_DEVICES=0`）；wrapper 会以规范 `--opt=value` + `--` 位置参数形式转发给上游 CLI。
+
+## 3. 代码层强制拦截的命令、参数与环境
 
 - **拦截的命令**（返回 `GUARD_BLOCKED`，退出码 `5`）：
-  `files rm`、`guard cancel`、`ssh`、`tui`、`mcp`、`login`、`logout`（若 `policy.json` 设 `allowRelease: false` 也会拦截 `rm`/`release`）
+  `pull`（缺少 SFTP 文件名路径穿越校验）、`files rm`、`guard cancel`、`ssh`、`tui`、`mcp`、`login`、`logout`（若 `policy.json` 设 `allowRelease: false` 也会拦截 `rm`/`release`）。
 - **拦截的参数**：
-  `--token`、`--base-url`、`--no-sweep`、`--show-password`、`--git-token`、`--on-finish release`、`rm --force`，以及 `exec`/`push`/`pull`/`files` 上的 `--start`。
-- **剥离的环境变量**：
-  子进程启动前自动清除 `AUTODL_BASE_URL`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、`GIT_TOKEN`、`GITHUB_TOKEN`、`GITEE_TOKEN`。
+  `--token`、`--base-url`、`--no-sweep`、`--show-password`、`--git-token`、`--on-finish release`、`rm --force`、`run --pull`、`run --pull-to`，`exec`/`push`/`files` 上的 `--start`，以及未知参数、重复单值参数、组合短参数（如 `-y-force`）、`-` 开头选项值与混合参数 `--help`。
+- **子进程环境变量白名单**：
+  子进程仅继承 `PATH`/`USER`/`LOGNAME`/`SHELL`/`TERM`/`LANG`/`LC_ALL`/`LC_CTYPE`/`TMPDIR`/`TZ`/`NO_COLOR`/`FORCE_COLOR`/`COLORTERM`，强制固定 `HOME` 为系统真实主目录、`AUTODL_CONFIG_DIR` 为真实主目录下的 `~/.config/autodl-cli`、`AUTODL_BASE_URL=https://api.autodl.com`，彻底剥离 `NODE_OPTIONS`、`XDG_CONFIG_HOME`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、代理变量及宿主 `GIT_TOKEN`/`GITHUB_TOKEN`/`GITEE_TOKEN`。
 
 ## 4. 内置 Pro GPU 规格与可建地区
 
@@ -90,6 +91,8 @@
 { "ok": false, "error": { "code": "GUARD_BLOCKED", "message": "...", "hint": "..." } }
 ```
 
+> **重要提示（远程退出码透传）**：`exec`、`run`、`deploy` 会直接透传远端进程的退出码。因此退出码 `5`（或其他非零值）**可能来自远端脚本自身而非 `GUARD_BLOCKED` / `INSUFFICIENT_BALANCE`**。自动化脚本与 Agent 必须始终解析 stdout JSON 中的 `ok`、`error.code` 与 `data.exitCode`，切勿仅凭进程退出码推断失败原因。
+
 | 退出码 | Error Code | 含义 |
 |---:|---|---|
 | `0` | — | 成功 |
@@ -97,7 +100,7 @@
 | `2` | `USAGE` | 参数错误 |
 | `3` | `AUTH_MISSING` / `AUTH_INVALID` | Token 未配置、失效或账号未实名认证 |
 | `4` | `NOT_FOUND` | 实例或资源不存在 |
-| `5` | `INSUFFICIENT_BALANCE` / `GUARD_BLOCKED` | 余额低于阈值或被 `autodl-safe` 安全护栏拦截 |
-| `6` | `NO_STOCK` | GPU 无库存（换规格或去掉 `--region` 重试） |
-| `7` | `TIMEOUT` | 等待开机或命令执行超时 |
+| `5` | `INSUFFICIENT_BALANCE` / `GUARD_BLOCKED` | 余额低于阈值或被 `autodl-safe` 安全护栏拦截（注意 `exec`/`run`/`deploy` 也可能透传远端退出码 `5`） |
+| `6` | `NO_STOCK` | GPU 无库存（换规格或去掉 `--region` 重试，换规格前须经用户确认） |
+| `7` | `TIMEOUT` | 等待开机或命令执行超时（须立即 `ls --json` 核查是否残留运行中实例） |
 | `8` | `SSH_FAILED` | SSH/SFTP 连接失败 |

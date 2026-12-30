@@ -1,49 +1,93 @@
 # AutoDL 常用工作流与排障指南
 
-以下示例中 `CLI="node <SKILL_ROOT>/scripts/autodl-safe.mjs"`。
+> **Shell 调用约定**：将下文中的 `<SKILL_ROOT>` 替换为 `SKILL.md` 所在目录的**带引号绝对路径**，直接执行 `node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ...`（不要使用 `CLI="node ..."` + `$CLI`，zsh 默认不做变量分词）。
+>
+> **计费确认提醒**：执行任何 `create`、`start`、`run`、`deploy` 之前，必须先向用户展示操作类型、GPU 规格/卡数、TTL、结束后动作与当前余额并获明确确认，再附加 `--confirm-billing`。
 
-## 工作流 1：一次性跑完就关机（首选）
+## 工作流 1A：纯计算一次性任务（无需回传文件，跑完自动关机）
 
-适合训练脚本、评测、批量推理等明确起止的任务，异常或中断都会自动触发关机：
+适合仅需查看 stdout/stderr 或将结果推送到外部存储（如 W&B/OSS）的任务：
 
 ```bash
-$CLI run "python train.py --epochs 3 --out /root/autodl-tmp/autodl-cli/out" \
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" run \
+  "python eval.py --epochs 3" \
   --gpu 4090D \
   --sync ./project \
-  --pull /root/autodl-tmp/autodl-cli/out \
-  --pull-to ./autodl-output \
   --ttl 2h \
   --timeout 90m \
+  --confirm-billing \
   --json
+
+# 无论 run 返回成功、报错还是被中断，务必执行 ls --json 核验实例已严格进入 shutdown！
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 ```
 
-检查要点：
-- `data.exitCode === 0` 表示远端命令成功；
-- `data.cleanup.stopped === true && data.cleanup.error === null` 表示实例已确认关机；
-- 若 `data.cleanup.error` 非空，立刻补发 `$CLI stop <instanceUuid> --json`。
+## 工作流 1B：带产物回传的一次性任务（安全下载 + 核验 + 关机）
+
+> `pull` 与 `run --pull`/`--pull-to` 因上游缺少 SFTP 文件名穿越校验已被拦截，带产物下载的任务统一采用 `--on-finish keep` + `queue add --download --checksum --wait`：
+
+```bash
+# 1. 运行任务（完成后暂时保持开机以便安全拉取产物，仍有 --ttl 兜底）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" run \
+  "python train.py --epochs 3 --out /root/autodl-tmp/autodl-cli/outputs" \
+  --gpu 4090D \
+  --sync ./project \
+  --on-finish keep \
+  --ttl 2h \
+  --timeout 90m \
+  --confirm-billing \
+  --json
+
+# 2. 安全下载产物到当前工作目录内（注意 basename 行为：目标传 `.` 会落盘为 `./outputs`；传 `./outputs` 会落盘为 `./outputs/outputs`）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue add \
+  <id> /root/autodl-tmp/autodl-cli/outputs . \
+  --download --checksum --wait --json
+
+# 3. 必须检查 queue ls --json 中该任务的 result.skipped 为空数组 []（防止静默跳过符号链接）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue ls --json
+
+# 4. 对照远端核验文件齐全非空
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" files ls <id> /root/autodl-tmp/autodl-cli/outputs --json
+
+# 5. 立即关机，并通过 ls --json 严格确认 status === "shutdown"
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" stop <id> --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
+```
 
 ## 工作流 2：多步骤调试（开卡 → 上传 → 分步执行 → 回传 → 关机）
 
 ```bash
-# 1. 开卡并等就绪（务必 --wait，不要指定 --region）
-$CLI create --gpu 4090 --ttl 2h --name exp-run --wait --json
+# 1. 开卡并等就绪（务必 --wait，不要指定 --region；须先获用户确认）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" create \
+  --gpu 4090 --ttl 2h --name exp-run --wait --confirm-billing --json
 
 # 2. 上传项目到数据盘
-$CLI push <id> ./project /root/autodl-tmp/project --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" push \
+  <id> ./project /root/autodl-tmp/project --json
 
-# 3. 远程检查 GPU 与运行命令（--cwd 切到项目目录）
-$CLI exec <id> "nvidia-smi" --json
-$CLI exec <id> "pip install -r requirements.txt && python eval.py" \
-  --cwd /root/autodl-tmp/project --timeout 45m --json
+# 3. 远程检查 GPU 与运行命令（--cwd 切到项目目录，--env 采用 --env=KEY=VALUE）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" exec <id> "nvidia-smi" --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" exec <id> \
+  "pip install -r requirements.txt && python eval.py" \
+  --cwd /root/autodl-tmp/project \
+  --env=HF_HOME=/root/autodl-tmp/hf-cache \
+  --timeout 45m \
+  --json
 
-# 4. 安全回传结果目录（优先用 queue add --download --checksum --wait）
-$CLI queue add <id> /root/autodl-tmp/project/outputs ./outputs --download --checksum --wait --json
+# 4. 安全回传结果目录（目标传 `.` 会创建 `./outputs`；传 `./outputs` 会落盘为 `./outputs/outputs`）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue add \
+  <id> /root/autodl-tmp/project/outputs . \
+  --download --checksum --wait --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue ls --json
 
-# 5. 无后续操作时立即关机并校验 stopped: true
-$CLI stop <id> --json
+# 5. 无后续操作时立即关机，并用 ls --json 确认 status === "shutdown"
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" stop <id> --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 
-# 6.（可选）若所有产物已核验完整且确认之后不再复用该实例，等待进入 shutdown 后释放：
-$CLI rm <id> --confirm-downloaded --confirm-no-reuse --yes --json
+# 6.（可选）若全部产物已核验（queue ls skipped: [] + 远端对照），确认不再复用并获用户授权，
+#    且 ls --json 已确认 status === "shutdown" 后再释放：
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" rm <id> \
+  --confirm-downloaded --confirm-no-reuse --yes --json
 ```
 
 ## 工作流 3：复用之前已关机的实例（省去重装环境）
@@ -52,70 +96,103 @@ $CLI rm <id> --confirm-downloaded --confirm-no-reuse --yes --json
 
 ```bash
 # 1. 确认实例 ID 与状态
-$CLI ls --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 
-# 2. 带 TTL 开机并等就绪
-$CLI start <id> --ttl 2h --wait --json
+# 2. 获用户确认后带 TTL 开机并等就绪；务必检查返回 JSON 中 data.inInstanceTimer === true
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" start <id> \
+  --ttl 2h --wait --confirm-billing --json
+
+# 若 inInstanceTimer 为 false（仅本机台账生效，实例内定时器未装上），立刻重设 TTL：
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" guard ttl <id> 2h --json
 
 # 3. 同步改动并执行
-$CLI push <id> ./project /root/autodl-tmp/project --json
-$CLI exec <id> "python train.py" --cwd /root/autodl-tmp/project --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" push <id> ./project /root/autodl-tmp/project --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" exec <id> "python train.py" \
+  --cwd /root/autodl-tmp/project --json
 
-# 4. 用完关机
-$CLI stop <id> --json
+# 4. 用完关机，并用 ls --json 确认 status === "shutdown"
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" stop <id> --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 ```
 
 ## 工作流 4：部署公开 Git 仓库
 
-> 注意：`autodl-safe` 默认屏蔽本机 `GITHUB_TOKEN`/`GIT_TOKEN` 与 `--git-token`，因此 `deploy` 默认仅面向公开仓库；私有仓库请先在本地克隆后再通过 `run --sync` 或 `push` 上传。
+> 注意：`autodl-safe` 默认屏蔽本机 `GITHUB_TOKEN`/`GIT_TOKEN`/`GITEE_TOKEN` 与 `--git-token`，因此 `deploy` 默认仅面向公开仓库；私有仓库请先在本地克隆后再通过 `run --sync` 或 `push` 上传。
 
 ```bash
-# 首次部署（自动探测 environment.yml / requirements.txt / pyproject.toml / package.json，结束后自动关机保留环境）
-$CLI deploy owner/repo --gpu 4090D --start "python benchmark.py" --ttl 2h --json
+# 首次部署（结束后默认关机保留环境；须先获用户确认）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" deploy owner/repo \
+  --gpu 4090D --start "python benchmark.py" --ttl 2h --confirm-billing --json
+
+# 验证实例已严格进入 shutdown（若使用经用户批准的 --detach，cleanup.stopped 会为 false）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 
 # 后续复用同一台实例（开机 -> git pull -> 重跑 -> 关机）
-$CLI deploy owner/repo --instance <id> --start "python benchmark.py" --ttl 2h --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" deploy owner/repo \
+  --instance <id> --start "python benchmark.py" --ttl 2h --confirm-billing --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 ```
 
 ## 工作流 5：数据下载完毕且不再复用 → 安全释放实例
 
-仅在**全部所需数据已下载到本地核验无误**且**确认不再复用该实例（并获用户同意）**时执行：
+仅在**全部所需数据已下载到本地核验无误**且**确认不再复用该实例（并获用户明确授权）**时执行：
 
 ```bash
-# 1. 确认所有产出已下载并校验
-$CLI queue add <id> /root/autodl-tmp/project/outputs ./outputs --download --checksum --wait --json
+# 1. 安全下载产物并校验
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue add \
+  <id> /root/autodl-tmp/project/outputs . \
+  --download --checksum --wait --json
 
-# 2. 先关机（确保停止计费且达到 shutdown 状态；禁止使用 --force）
-$CLI stop <id> --json
+# 2. 检查 queue ls --json 中对应任务的 result.skipped 为 []（防止跳过符号链接导致遗漏）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" queue ls --json
 
-# 3. 确认状态已变为 shutdown 后再释放（若仍在 shutting_down，稍等几秒用 ls/info 确认后再试）
-$CLI rm <id> --confirm-downloaded --confirm-no-reuse --yes --json
+# 3. 对照远端文件列表与本地文件，确认关键产物均存在且非空
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" exec <id> \
+  "find /root/autodl-tmp/project/outputs -maxdepth 3 -ls" --json
+
+# 4. 先关机，再循环检查 ls --json 直至 status 严格等于 "shutdown"（禁止 --force）
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" stop <id> --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
+
+# 5. 确认 status === "shutdown" 后执行有条件释放
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" rm <id> \
+  --confirm-downloaded --confirm-no-reuse --yes --json
 ```
 
 ## 工作流 6：超时实例兜底清理
 
 ```bash
 # 查看本地台账记录
-$CLI guard list --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" guard list --json
 
 # 手动立即清理所有超时仍在计费的实例
-$CLI guard sweep --json
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" guard sweep --json
+
+# 核验所有实例当前真实状态
+node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 ```
 
 ## AutoDL 平台常见坑位与排障
 
-1. **`NO_STOCK`（退出码 6）**：
+1. **绝不盲信单次 `stopped: true` 或异常返回**：
+   - 上游 `stop` 在状态查询失败时可能仍返回 `stopped: true, status: "unknown"`（退出码 0）；`run`/`deploy` 报错或中断时 JSON 可能不含 `data.cleanup` 和实例 ID。
+   - **唯一可靠标准**：每次 `stop`、`run`、`deploy` 或任意计费命令失败/超时/中断后，立即运行 `ls --json` 并确认实例 `status === "shutdown"`；若为 `"shutting_down"` 则稍等再查，若仍在 `"running"` 则补发 `stop <id> --json`。
+2. **`inInstanceTimer: false`（定时器未写入实例内部）**：
+   - `start` 与 `guard ttl` 在 SSH 短暂失败时仍可能成功返回，但 `data.inInstanceTimer` 为 `false`（只有本机台账记录，若本机离线/休眠则不会自动关机）。
+   - 解决：立刻重试 `guard ttl <id> <dur> --json` 直到 `inInstanceTimer: true`，否则不要无人值守离开，应先 `stop <id>`。
+3. **`queue add --download` 的基名保留与符号链接跳过**：
+   - `queue add <id> /root/autodl-tmp/project/outputs ./outputs --download` 会把远端目录基名 `outputs` 放进目标目录，最终路径是 `./outputs/outputs`；希望落盘到 `./outputs` 时，本地目标应传 `.`。
+   - `queue` 会跳过远端符号链接并仍将任务标记为 `completed`，且 `queue add --wait` 输出不显示 `result.skipped`、`--checksum` 只校验实际传输的文件。释放实例前务必运行 `queue ls --json` 确认 `result.skipped` 为 `[]` 并对照远端文件列表复核。
+4. **`NO_STOCK`（退出码 6）**：
    - `stock` 返回的是弹性部署库存，与 Pro 实例实际余量不严格一致；
-   - 解决：不要指定 `--region`，或切换同类显存 GPU（例如 `4090D` ↔ `4090` ↔ `3090` ↔ `4080`）。
-2. **`AUTH_INVALID`（退出码 3）**：
+   - 解决：不要指定 `--region`，或经用户确认后切换同类显存 GPU（例如 `4090D` ↔ `4090` ↔ `3090` ↔ `4080`）。
+5. **`AUTH_INVALID`（退出码 3）**：
    - 可能是 Token 过期、重置，或 AutoDL 账号尚未完成实名认证（官方开放 API 要求先实名）；
    - 提示用户检查实名状态并在本地终端重新运行 `auth set`。
-3. **系统盘满（30 GB 限制）**：
+6. **系统盘满（30 GB 限制）**：
    - AutoDL 系统盘 `/root` 固定 30 GB，模型权重、数据集和缓存（`HF_HOME`、`PIP_CACHE_DIR`）应放 `/root/autodl-tmp/`；
-   - 可在 `exec` 中传入 `--env HF_HOME=/root/autodl-tmp/hf-cache`。
-4. **保存镜像（`image save`）不含数据盘**：
+   - 可在 `exec` / `run` / `deploy` 中传入 `--env=HF_HOME=/root/autodl-tmp/hf-cache`。
+7. **保存镜像（`image save`）不含数据盘**：
    - `image save` 只打包系统盘 `/root`（适合保存 conda 环境），不会包含 `/root/autodl-tmp/` 下的代码与数据。
-5. **非交互命令找不到 `python`/`conda`**：
+8. **非交互命令找不到 `python`/`conda`**：
    - `exec` 默认通过 `bash -lc` 登录 shell 执行，已自动加载 `/root/miniconda3/bin`；如使用自定义虚拟环境，先 `source <venv>/bin/activate` 或指定完整路径。
-6. **关机返回 `stopped: false`**：
-   - 实例刚启动还未完全就绪时，单次 `power_off` 可能未立即生效；等待 10–20 秒后再次执行 `stop <id> --json` 直到 `stopped: true`。

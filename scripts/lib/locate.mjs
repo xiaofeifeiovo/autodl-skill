@@ -1,81 +1,80 @@
-import { existsSync, realpathSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(realpathSync(fileURLToPath(import.meta.url)));
 export const SKILL_ROOT = resolve(HERE, "..", "..");
+export const EXPECTED_UPSTREAM_PACKAGE = "@minato-aqukin/autodl-cli";
+export const EXPECTED_UPSTREAM_VERSION = "0.3.1";
+
+function isWithin(childPath, parentPath) {
+  return childPath === parentPath || childPath.startsWith(`${parentPath}${sep}`);
+}
 
 /**
- * Locate the upstream `@minato-aqukin/autodl-cli` entry point.
+ * Locate the strictly pinned upstream `@minato-aqukin/autodl-cli@0.3.1` entry point.
  *
- * Resolution order:
- *   1. `AUTODL_CLI_BIN` explicit override (if set by human)
- *   2. Local pinned dependency `<skill>/node_modules/@minato-aqukin/autodl-cli/dist/cli.js`
- *   3. Sibling audited checkout `<skill>/../AutoDL-cli/dist/cli.js`
- *   4. `autodl` binary in `PATH`
- *
- * Never triggers an implicit network download (no `npx -y`).
+ * Security invariants:
+ *   - Only uses `<skillRoot>/node_modules/@minato-aqukin/autodl-cli/dist/cli.js`.
+ *   - Verifies package name and exact version (`0.3.1`) from its package.json.
+ *   - Never falls back to `AUTODL_CLI_BIN`, sibling checkouts, `PATH`, or `npx`.
  */
-export function locateUpstreamCli({
-  env = process.env,
-  skillRoot = SKILL_ROOT,
-  selfPath = resolve(skillRoot, "scripts", "autodl-safe.mjs"),
-} = {}) {
-  const explicit = env.AUTODL_CLI_BIN?.trim();
-  if (explicit) {
-    if (!existsSync(explicit)) {
-      return {
-        found: false,
-        error: `AUTODL_CLI_BIN 指向的文件不存在：${explicit}`,
-      };
-    }
-    return makeTarget(explicit, "env:AUTODL_CLI_BIN");
+export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
+  const pkgDir = join(skillRoot, "node_modules", "@minato-aqukin", "autodl-cli");
+  const pkgJsonPath = join(pkgDir, "package.json");
+  const cliPath = join(pkgDir, "dist", "cli.js");
+
+  if (!existsSync(pkgJsonPath) || !existsSync(cliPath)) {
+    return {
+      found: false,
+      error: `未找到锁定的上游依赖 ${EXPECTED_UPSTREAM_PACKAGE}@${EXPECTED_UPSTREAM_VERSION}。请在 ${skillRoot} 目录运行 \`npm ci\` 安装。`,
+    };
   }
 
-  const localDep = join(skillRoot, "node_modules", "@minato-aqukin", "autodl-cli", "dist", "cli.js");
-  if (existsSync(localDep)) {
-    return makeTarget(localDep, "local-dependency");
+  let pkgDirReal;
+  let pkgJsonReal;
+  let cliReal;
+  try {
+    pkgDirReal = realpathSync(pkgDir);
+    pkgJsonReal = realpathSync(pkgJsonPath);
+    cliReal = realpathSync(cliPath);
+  } catch (err) {
+    return {
+      found: false,
+      error: `无法解析上游依赖真实路径：${err.message}`,
+    };
   }
 
-  const siblingCheckout = resolve(skillRoot, "..", "AutoDL-cli", "dist", "cli.js");
-  if (existsSync(siblingCheckout)) {
-    return makeTarget(siblingCheckout, "sibling-checkout");
+  if (!isWithin(pkgJsonReal, pkgDirReal) || !isWithin(cliReal, pkgDirReal)) {
+    return {
+      found: false,
+      error: `上游依赖路径异常（符号链接越出依赖包目录），已拒绝加载。`,
+    };
   }
 
-  const pathVar = env.PATH ?? "";
-  const binNames = process.platform === "win32" ? ["autodl.cmd", "autodl.exe", "autodl"] : ["autodl"];
-  const normalizedSelf = safeRealpath(selfPath);
-
-  for (const dir of pathVar.split(delimiter).filter(Boolean)) {
-    for (const name of binNames) {
-      const candidate = join(dir, name);
-      if (!existsSync(candidate)) continue;
-      if (safeRealpath(candidate) === normalizedSelf) continue;
-      return makeTarget(candidate, "PATH");
-    }
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(pkgJsonReal, "utf8"));
+  } catch (err) {
+    return {
+      found: false,
+      error: `无法解析上游依赖 package.json：${err.message}`,
+    };
   }
 
-  return {
-    found: false,
-    error: `未找到上游 AutoDL-cli。请在 ${skillRoot} 目录运行 \`npm install\` 安装锁定的 @minato-aqukin/autodl-cli@0.3.1。`,
-  };
-}
+  if (pkg?.name !== EXPECTED_UPSTREAM_PACKAGE || pkg?.version !== EXPECTED_UPSTREAM_VERSION) {
+    return {
+      found: false,
+      error: `上游依赖版本不匹配：要求 ${EXPECTED_UPSTREAM_PACKAGE}@${EXPECTED_UPSTREAM_VERSION}，实际为 ${pkg?.name ?? "unknown"}@${pkg?.version ?? "unknown"}。请运行 \`npm ci\` 恢复锁定版本。`,
+    };
+  }
 
-function makeTarget(targetPath, source) {
-  const isJs = targetPath.endsWith(".js") || targetPath.endsWith(".mjs");
   return {
     found: true,
-    source,
-    path: targetPath,
-    command: isJs ? process.execPath : targetPath,
-    prefixArgs: isJs ? [targetPath] : [],
+    source: "pinned-local-dependency",
+    version: pkg.version,
+    path: cliReal,
+    command: process.execPath,
+    prefixArgs: [cliReal],
   };
-}
-
-function safeRealpath(p) {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
 }

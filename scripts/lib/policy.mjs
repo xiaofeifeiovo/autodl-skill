@@ -1,7 +1,22 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
-import { safeConfigDir } from "./auth.mjs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import {
+  assertNoSymlinksUnderBase,
+  realUserHome,
+  safeConfigDir,
+  upstreamConfigDir,
+} from "./auth.mjs";
+import { SKILL_ROOT } from "./locate.mjs";
 
 export const EXIT_CODE = {
   OK: 0,
@@ -11,6 +26,8 @@ export const EXIT_CODE = {
   NOT_FOUND: 4,
   GUARD_BLOCKED: 5,
 };
+
+export const OFFICIAL_BASE_URL = "https://api.autodl.com";
 
 /** Hard upper ceilings even if ~/.config/autodl-safe/policy.json overrides defaults. */
 const HARD_CEILINGS = {
@@ -26,104 +43,21 @@ export const DEFAULT_POLICY = Object.freeze({
   maxGpus: 1,
   maxDiskGb: 100,
   minBalanceYuan: 5,
-  allowedGpus: null, // null = any Pro GPU spec; or array of normalized aliases/ids
+  allowedGpus: null, // null = any Pro GPU spec; or non-empty array of normalized aliases/ids
   allowRelease: true, // conditional `rm` requiring prior `stop` + explicit confirm flags
   allowGitTokenForwarding: false,
-  allowCustomBaseUrl: false,
-  customBaseUrl: null,
 });
+
+const ALLOWED_POLICY_KEYS = new Set(Object.keys(DEFAULT_POLICY));
 
 const DURATION_PATTERN = /^(\d+(?:\.\d+)?)(s|m|h|d)?$/i;
 const UNIT_SECONDS = { s: 1, m: 60, h: 3600, d: 86400 };
+const INT_PATTERN = /^\d+$/;
+const NUMBER_PATTERN = /^\d+(?:\.\d+)?$/;
+const ENV_PAIR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-export function parseDurationSeconds(input, { bareUnit = "m" } = {}) {
-  if (typeof input !== "string" || !input.trim()) return null;
-  const match = DURATION_PATTERN.exec(input.trim());
-  if (!match) return null;
-  const value = Number(match[1]);
-  const unit = (match[2] ?? bareUnit).toLowerCase();
-  const factor = UNIT_SECONDS[unit];
-  if (!Number.isFinite(value) || !factor) return null;
-  const seconds = Math.round(value * factor);
-  return seconds > 0 ? seconds : null;
-}
-
-export function policyFilePath(home) {
-  return join(safeConfigDir(home), "policy.json");
-}
-
-/**
- * Load optional human-edited policy overrides from `~/.config/autodl-safe/policy.json`.
- * Deliberately ignores environment variables for raising limits so an agent cannot
- * weaken guardrails by prefixing `MAX_TTL=999h` on a single shell invocation.
- */
-export function loadPolicy(home) {
-  const policy = { ...DEFAULT_POLICY };
-  const file = policyFilePath(home);
-  if (!existsSync(file)) return policy;
-
-  const st = statSync(file);
-  if (process.platform !== "win32" && (st.mode & 0o022) !== 0) {
-    throw new PolicyError(
-      `安全策略文件 ${file} 权限过宽（允许组或其他用户写入），已拒绝加载`,
-      "请运行 chmod 600 或 chmod 644 收紧策略文件权限。",
-    );
-  }
-
-  let raw;
-  try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
-  } catch (err) {
-    throw new PolicyError(
-      `安全策略文件 ${file} JSON 解析失败：${err.message}`,
-      "修复 JSON 格式，或删除该文件恢复默认安全策略。",
-    );
-  }
-
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return policy;
-
-  if (typeof raw.maxTtl === "string") {
-    const sec = parseDurationSeconds(raw.maxTtl);
-    if (sec && sec <= HARD_CEILINGS.maxTtlSeconds) policy.maxTtl = raw.maxTtl.trim();
-  }
-  if (typeof raw.defaultTtl === "string") {
-    const defSec = parseDurationSeconds(raw.defaultTtl);
-    const maxSec = parseDurationSeconds(policy.maxTtl);
-    if (defSec && maxSec && defSec <= maxSec) policy.defaultTtl = raw.defaultTtl.trim();
-  }
-  if (Number.isInteger(raw.maxGpus) && raw.maxGpus >= 1 && raw.maxGpus <= HARD_CEILINGS.maxGpus) {
-    policy.maxGpus = raw.maxGpus;
-  }
-  if (
-    Number.isInteger(raw.maxDiskGb) &&
-    raw.maxDiskGb >= 0 &&
-    raw.maxDiskGb <= HARD_CEILINGS.maxDiskGb
-  ) {
-    policy.maxDiskGb = raw.maxDiskGb;
-  }
-  if (
-    typeof raw.minBalanceYuan === "number" &&
-    Number.isFinite(raw.minBalanceYuan) &&
-    raw.minBalanceYuan >= HARD_CEILINGS.minBalanceYuanFloor
-  ) {
-    policy.minBalanceYuan = raw.minBalanceYuan;
-  }
-  if (Array.isArray(raw.allowedGpus) && raw.allowedGpus.every((x) => typeof x === "string")) {
-    policy.allowedGpus = raw.allowedGpus.map((x) => x.trim().toLowerCase()).filter(Boolean);
-  }
-  if (raw.allowRelease === false) {
-    policy.allowRelease = false;
-  }
-  if (raw.allowGitTokenForwarding === true) {
-    policy.allowGitTokenForwarding = true;
-  }
-  if (raw.allowCustomBaseUrl === true && typeof raw.customBaseUrl === "string" && raw.customBaseUrl.trim()) {
-    policy.allowCustomBaseUrl = true;
-    policy.customBaseUrl = raw.customBaseUrl.trim();
-  }
-
-  return policy;
-}
+const IS_CASE_INSENSITIVE_PLATFORM =
+  process.platform === "darwin" || process.platform === "win32";
 
 export class PolicyError extends Error {
   constructor(message, hint, { code = "GUARD_BLOCKED", exitCode = EXIT_CODE.GUARD_BLOCKED } = {}) {
@@ -143,135 +77,256 @@ export class PolicyError extends Error {
   }
 }
 
-/** Global flags that consume a following argument when written without `=`. */
-const GLOBAL_VALUE_FLAGS = new Set(["--token", "--base-url", "--lang"]);
+export function parseDurationSeconds(input, { bareUnit = "m" } = {}) {
+  if (typeof input !== "string" || !input.trim()) return null;
+  const match = DURATION_PATTERN.exec(input.trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  const unit = (match[2] ?? bareUnit).toLowerCase();
+  const factor = UNIT_SECONDS[unit];
+  if (!Number.isFinite(value) || !factor) return null;
+  const seconds = Math.round(value * factor);
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
+}
 
-/** Subcommand-specific flags that consume a following argument (single or variadic). */
-const SUBCOMMAND_VALUE_FLAGS = {
-  ls: new Set(["--status"]),
-  list: new Set(["--status"]),
-  images: new Set(["--page", "--page-size"]),
-  stock: new Set(["--gpu", "--region"]),
-  create: new Set([
-    "--gpu",
-    "--num",
-    "--image",
-    "--cuda",
-    "--region",
-    "--disk",
-    "--name",
-    "--ttl",
-    "--start-command",
-    "--min-balance",
-  ]),
-  start: new Set(["--ttl", "--start-command"]),
-  exec: new Set(["--cwd", "--timeout", "--env"]),
-  push: new Set(["--ignore"]),
-  pull: new Set([]),
-  run: new Set([
-    "--gpu",
-    "--num",
-    "--image",
-    "--cuda",
-    "--region",
-    "--disk",
-    "--name",
-    "--ttl",
-    "--sync",
-    "--workdir",
-    "--pull",
-    "--pull-to",
-    "--on-finish",
-    "--timeout",
-    "--min-balance",
-    "--env",
-  ]),
-  deploy: new Set([
-    "--gpu",
-    "--instance",
-    "--branch",
-    "--dir",
-    "--setup",
-    "--start",
-    "--git-token",
-    "--num",
-    "--image",
-    "--region",
-    "--disk",
-    "--name",
-    "--ttl",
-    "--on-finish",
-    "--timeout",
-    "--min-balance",
-    "--env",
-  ]),
-  "guard idle": new Set(["--threshold", "--samples", "--interval"]),
-  "guard ttl": new Set([]),
-  "guard list": new Set([]),
-  "guard sweep": new Set([]),
-  "image save": new Set([]),
-  "files ls": new Set([]),
-  "files mkdir": new Set([]),
-  "files mv": new Set([]),
-  "queue add": new Set([]),
-  "queue ls": new Set([]),
-  "queue resume": new Set([]),
-  "queue cancel": new Set([]),
-  "queue resolve": new Set([]),
-  rm: new Set([]),
-  release: new Set([]),
-};
+export function policyFilePath(home) {
+  return join(safeConfigDir(home), "policy.json");
+}
+
+/**
+ * Load optional human-edited policy overrides from `~/.config/autodl-safe/policy.json`.
+ *
+ * Security invariants:
+ * - Resolves against `os.userInfo().homedir` (never HOME or XDG_CONFIG_HOME).
+ * - Refuses symlinks (file or parent directories) and group/world-writable policy files.
+ * - Fails CLOSED on any unknown key, invalid type, out-of-range value, or empty allowedGpus.
+ * - Automatically clamps `defaultTtl` down to `maxTtl` if `maxTtl` is lowered without
+ *   setting `defaultTtl` explicitly (while rejecting explicit `defaultTtl > maxTtl`).
+ */
+export function loadPolicy(home) {
+  const policy = { ...DEFAULT_POLICY };
+  const baseHome = home ?? realUserHome();
+  const file = policyFilePath(baseHome);
+
+  try {
+    assertNoSymlinksUnderBase(file, baseHome, { expectTargetFile: true });
+  } catch (err) {
+    throw new PolicyError(
+      `安全策略文件路径异常：${err.message}`,
+      "请确保 ~/.config/autodl-safe/policy.json 及其上级配置目录均不是符号链接。",
+    );
+  }
+
+  let fd;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    if (err?.code === "ENOENT") return policy;
+    if (err?.code === "ELOOP") {
+      throw new PolicyError(
+        `安全策略文件 ${file} 不能是符号链接，已拒绝加载`,
+        "请将其替换为普通文件并设置权限 600。",
+      );
+    }
+    throw new PolicyError(
+      `无法打开安全策略文件 ${file}：${err.message}`,
+      "请检查文件权限后重试。",
+    );
+  }
+
+  let content;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new PolicyError(
+        `安全策略文件 ${file} 不能是非普通文件，已拒绝加载`,
+        "请将其替换为普通文件并设置权限 600。",
+      );
+    }
+    if (process.platform !== "win32" && (st.mode & 0o022) !== 0) {
+      throw new PolicyError(
+        `安全策略文件 ${file} 权限过宽（允许组或其他用户写入），已拒绝加载`,
+        "请运行 chmod 600 或 chmod 644 收紧策略文件权限。",
+      );
+    }
+    content = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(content);
+  } catch (err) {
+    throw new PolicyError(
+      `安全策略文件 ${file} JSON 解析失败：${err.message}`,
+      "修复 JSON 格式，或删除该文件恢复默认安全策略。",
+    );
+  }
+
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PolicyError(
+      `安全策略文件 ${file} 顶层必须是 JSON 对象`,
+      "修复 policy.json 格式，或删除该文件恢复默认安全策略。",
+    );
+  }
+
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_POLICY_KEYS.has(key)) {
+      throw new PolicyError(
+        `安全策略文件 ${file} 包含未知或已移除的配置项 "${key}"`,
+        `仅允许配置以下字段：${[...ALLOWED_POLICY_KEYS].join(", ")}。`,
+      );
+    }
+  }
+
+  if ("maxTtl" in raw) {
+    if (typeof raw.maxTtl !== "string") {
+      throw new PolicyError(
+        `policy.json 中 maxTtl 必须是时长字符串（如 "4h"），收到 ${typeof raw.maxTtl}`,
+        "请修正 policy.json 中的 maxTtl。",
+      );
+    }
+    const sec = parseDurationSeconds(raw.maxTtl);
+    if (!sec || sec > HARD_CEILINGS.maxTtlSeconds) {
+      throw new PolicyError(
+        `policy.json 中 maxTtl "${raw.maxTtl}" 无效或超过硬顶上限 24h`,
+        "请将 maxTtl 设置为不超过 24h 的有效时长。",
+      );
+    }
+    policy.maxTtl = raw.maxTtl.trim();
+  }
+
+  const maxTtlSec = parseDurationSeconds(policy.maxTtl);
+
+  if ("defaultTtl" in raw) {
+    if (typeof raw.defaultTtl !== "string") {
+      throw new PolicyError(
+        `policy.json 中 defaultTtl 必须是时长字符串（如 "2h"），收到 ${typeof raw.defaultTtl}`,
+        "请修正 policy.json 中的 defaultTtl。",
+      );
+    }
+    const defSec = parseDurationSeconds(raw.defaultTtl);
+    if (!defSec || defSec > maxTtlSec) {
+      throw new PolicyError(
+        `policy.json 中 defaultTtl "${raw.defaultTtl}" 无效或大于 maxTtl (${policy.maxTtl})`,
+        "请确保 defaultTtl 为有效时长且不超过 maxTtl。",
+      );
+    }
+    policy.defaultTtl = raw.defaultTtl.trim();
+  } else {
+    // If maxTtl was tightened below the built-in defaultTtl (e.g. maxTtl: "1h"),
+    // clamp defaultTtl so auto-injection never violates maxTtl.
+    const defaultSec = parseDurationSeconds(policy.defaultTtl);
+    if (defaultSec > maxTtlSec) {
+      policy.defaultTtl = policy.maxTtl;
+    }
+  }
+
+  if ("maxGpus" in raw) {
+    if (!Number.isInteger(raw.maxGpus) || raw.maxGpus < 1 || raw.maxGpus > HARD_CEILINGS.maxGpus) {
+      throw new PolicyError(
+        `policy.json 中 maxGpus 必须是 1–${HARD_CEILINGS.maxGpus} 的整数，收到 ${JSON.stringify(raw.maxGpus)}`,
+        `请将 maxGpus 设置在 1 到 ${HARD_CEILINGS.maxGpus} 之间。`,
+      );
+    }
+    policy.maxGpus = raw.maxGpus;
+  }
+
+  if ("maxDiskGb" in raw) {
+    if (
+      !Number.isInteger(raw.maxDiskGb) ||
+      raw.maxDiskGb < 0 ||
+      raw.maxDiskGb > HARD_CEILINGS.maxDiskGb
+    ) {
+      throw new PolicyError(
+        `policy.json 中 maxDiskGb 必须是 0–${HARD_CEILINGS.maxDiskGb} 的整数，收到 ${JSON.stringify(raw.maxDiskGb)}`,
+        `请将 maxDiskGb 设置在 0 到 ${HARD_CEILINGS.maxDiskGb} 之间。`,
+      );
+    }
+    policy.maxDiskGb = raw.maxDiskGb;
+  }
+
+  if ("minBalanceYuan" in raw) {
+    if (
+      typeof raw.minBalanceYuan !== "number" ||
+      !Number.isFinite(raw.minBalanceYuan) ||
+      raw.minBalanceYuan < HARD_CEILINGS.minBalanceYuanFloor
+    ) {
+      throw new PolicyError(
+        `policy.json 中 minBalanceYuan 必须是 ≥ ${HARD_CEILINGS.minBalanceYuanFloor} 的有限数字，收到 ${JSON.stringify(raw.minBalanceYuan)}`,
+        `请将 minBalanceYuan 设置为不少于 ¥${HARD_CEILINGS.minBalanceYuanFloor} 的数字。`,
+      );
+    }
+    policy.minBalanceYuan = raw.minBalanceYuan;
+  }
+
+  if ("allowedGpus" in raw) {
+    if (raw.allowedGpus === null) {
+      policy.allowedGpus = null;
+    } else if (Array.isArray(raw.allowedGpus)) {
+      if (raw.allowedGpus.length === 0) {
+        throw new PolicyError(
+          `policy.json 中 allowedGpus 不能为空数组 []（如需不限制请设为 null）`,
+          '请填入允许的 GPU 规格列表（如 ["4090", "4090d"]）或设为 null。',
+        );
+      }
+      const normalized = [];
+      for (const item of raw.allowedGpus) {
+        if (typeof item !== "string" || !item.trim()) {
+          throw new PolicyError(
+            `policy.json 中 allowedGpus 每一项必须是非空字符串，收到 ${JSON.stringify(item)}`,
+            '请修正 allowedGpus 数组内容（如 ["4090", "4090d"]）。',
+          );
+        }
+        normalized.push(item.trim().toLowerCase());
+      }
+      policy.allowedGpus = normalized;
+    } else {
+      throw new PolicyError(
+        `policy.json 中 allowedGpus 必须是字符串数组或 null，收到 ${typeof raw.allowedGpus}`,
+        '请将 allowedGpus 设为 null 或字符串数组（如 ["4090"]）。',
+      );
+    }
+  }
+
+  if ("allowRelease" in raw) {
+    if (typeof raw.allowRelease !== "boolean") {
+      throw new PolicyError(
+        `policy.json 中 allowRelease 必须是布尔值（true/false），收到 ${JSON.stringify(raw.allowRelease)}`,
+        "请使用 JSON 布尔值 true 或 false，不要使用字符串。",
+      );
+    }
+    policy.allowRelease = raw.allowRelease;
+  }
+
+  if ("allowGitTokenForwarding" in raw) {
+    if (typeof raw.allowGitTokenForwarding !== "boolean") {
+      throw new PolicyError(
+        `policy.json 中 allowGitTokenForwarding 必须是布尔值（true/false），收到 ${JSON.stringify(raw.allowGitTokenForwarding)}`,
+        "请使用 JSON 布尔值 true 或 false，不要使用字符串。",
+      );
+    }
+    policy.allowGitTokenForwarding = raw.allowGitTokenForwarding;
+  }
+
+  return policy;
+}
 
 const TWO_LEVEL_GROUPS = new Set(["guard", "image", "files", "queue"]);
-
-/** Explicit allowlist of upstream AutoDL-cli commands. Everything else is denied. */
-const ALLOWED_COMMANDS = new Set([
-  "account",
-  "balance",
-  "whoami",
-  "ls",
-  "list",
-  "info",
-  "stock",
-  "gpus",
-  "regions",
-  "images",
-  "create",
-  "start",
-  "stop",
-  "rm",
-  "release",
-  "exec",
-  "push",
-  "pull",
-  "run",
-  "deploy",
-  "guard ttl",
-  "guard idle",
-  "guard list",
-  "guard sweep",
-  "image save",
-  "files ls",
-  "files mkdir",
-  "files mv",
-  "queue add",
-  "queue ls",
-  "queue resume",
-  "queue cancel",
-  "queue resolve",
-]);
-
-/** Commands that can run without resolving an AutoDL API token. */
-const TOKEN_OPTIONAL_COMMANDS = new Set(["gpus", "regions", "guard list"]);
 
 const BLOCKED_EXPLANATIONS = {
   "files rm": {
     msg: "安全护栏已拦截 `files rm`：远程递归删除不可恢复。",
-    hint: "如确需清理实例文件，请由人工核对后处理，或在明确范围内谨慎使用 `exec`。",
+    hint: "如确需清理远端文件，必须先征得用户明确同意后由人工处理。",
   },
   "guard cancel": {
     msg: "安全护栏已拦截 `guard cancel`：禁止取消定时自动关机（TTL）。",
     hint: "如需延长运行时长，请使用 `guard ttl <id> <时长>` 重新设置（不超过最大 TTL 上限）。",
+  },
+  pull: {
+    msg: "安全护栏已拦截 `pull`：上游 `pull` 实现缺少 SFTP 远端文件名路径穿越（safeName）校验，不可信远端目录可能覆盖本机任意文件。",
+    hint: "请改用带安全文件名校验与 SHA-256 校验的传输队列：`queue add <id> <remote> <local> --download --checksum --wait --json`。",
   },
   ssh: {
     msg: "安全护栏已拦截交互式 `ssh`（且 `--print` 会输出明文密码）。",
@@ -295,151 +350,996 @@ const BLOCKED_EXPLANATIONS = {
   },
 };
 
-/** Parse raw argv into command key, flags map, positional args, and whether --help/--json was asked. */
-export function parseArgs(argv) {
-  const sepIndex = argv.indexOf("--");
-  const head = sepIndex >= 0 ? argv.slice(0, sepIndex) : [...argv];
-  const tail = sepIndex >= 0 ? argv.slice(sepIndex) : [];
+const GLOBAL_OPTIONS = {
+  "--json": { type: "boolean" },
+  "--verbose": { type: "boolean" },
+  "--no-color": { type: "boolean" },
+  "--lang": { type: "enum", values: ["zh", "en"] },
+  "--help": { type: "help" },
+  "-h": { type: "help", canonical: "--help" },
+  "--token": {
+    type: "blocked",
+    msg: "安全护栏已拦截 `--token`：禁止通过命令行参数传递 Token。",
+    hint: "请由人工运行 `node scripts/autodl-safe.mjs auth set` 将 Token 存入 Keychain / 0600 文件。",
+  },
+  "--base-url": {
+    type: "blocked",
+    msg: "安全护栏已拦截 `--base-url`：禁止动态覆盖 API 地址，以防止 Token 外泄。",
+    hint: `本封装已将 API 地址固定为官方 ${OFFICIAL_BASE_URL}。`,
+  },
+  "--no-sweep": {
+    type: "blocked",
+    msg: "安全护栏已拦截 `--no-sweep`：禁止跳过超时实例清理检查。",
+    hint: "移除 `--no-sweep` 后重试。",
+  },
+};
 
-  // Pass 1: find the command (and optional 2nd-level subcommand) while skipping known global value flags.
-  const positionalsWithIndices = [];
-  let commandKey = null;
-  let cmdParts = [];
-  const flags = [];
+const BLOCKED_START_OPT = (cmdName) => ({
+  type: "blocked",
+  msg: `安全护栏已拦截 \`${cmdName} --start\`：该参数开机不会自动设置 TTL 定时关机。`,
+  hint: "请先征得用户确认后执行 `start <id> --ttl 2h --wait --confirm-billing --json` 安全开机，再执行当前命令。",
+});
 
-  for (let i = 0; i < head.length; i++) {
-    const token = head[i];
-    if (token.startsWith("-") && token !== "-") {
-      const eq = token.indexOf("=");
-      const name = eq >= 0 ? token.slice(0, eq) : token;
-      const inlineValue = eq >= 0 ? token.slice(eq + 1) : undefined;
-      const knownValFlags =
-        commandKey && SUBCOMMAND_VALUE_FLAGS[commandKey]
-          ? SUBCOMMAND_VALUE_FLAGS[commandKey]
-          : null;
-      const expectsValue = GLOBAL_VALUE_FLAGS.has(name) || Boolean(knownValFlags?.has(name));
+const BLOCKED_RUN_PULL_OPT = {
+  type: "blocked",
+  msg: "安全护栏已拦截 `run --pull` / `--pull-to`：上游 `run --pull` 复用缺少 SFTP 文件名路径穿越校验的 `pull` 实现。",
+  hint: "如需回传产物，请使用 `run ... --on-finish keep --ttl 2h --confirm-billing --json`，任务完成后用 `queue add <id> <remote> ./outputs --download --checksum --wait --json` 安全下载并核验，再执行 `stop <id> --json` 并用 `ls --json` 确认 shutdown。",
+};
 
-      if (inlineValue !== undefined) {
-        flags.push({ name, value: inlineValue, index: i, hasInline: true });
-      } else if (expectsValue && i + 1 < head.length && !head[i + 1].startsWith("-")) {
-        flags.push({ name, value: head[i + 1], index: i, valueIndex: i + 1, hasInline: false });
-        i++;
-      } else {
-        flags.push({ name, value: true, index: i, hasInline: false });
+/**
+ * Strict per-command schema matching `@minato-aqukin/autodl-cli@0.3.1` verbatim.
+ * Raw arguments are NEVER forwarded; `evaluatePolicy` parses against this schema
+ * and reconstructs a canonical argv array with `--opt=val` and `--` before positionals.
+ */
+const COMMAND_SCHEMAS = {
+  account: { minPos: 0, maxPos: 0, options: {} },
+  balance: { minPos: 0, maxPos: 0, options: {} },
+  whoami: { minPos: 0, maxPos: 0, options: {} },
+  gpus: { minPos: 0, maxPos: 0, options: {} },
+  regions: { minPos: 0, maxPos: 0, options: {} },
+  images: {
+    minPos: 0,
+    maxPos: 0,
+    options: {
+      "--base": { type: "boolean" },
+      "--page": { type: "int", min: 1 },
+      "--page-size": { type: "int", min: 1 },
+    },
+  },
+  stock: {
+    minPos: 0,
+    maxPos: 0,
+    options: {
+      "--gpu": { type: "string" },
+      "--region": { type: "string", variadic: true },
+      "--all": { type: "boolean" },
+    },
+  },
+  ls: {
+    minPos: 0,
+    maxPos: 0,
+    options: {
+      "--status": { type: "string" },
+    },
+  },
+  list: {
+    minPos: 0,
+    maxPos: 0,
+    options: {
+      "--status": { type: "string" },
+    },
+  },
+  info: {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {
+      "--show-password": {
+        type: "blocked",
+        msg: "安全护栏已拦截 `info --show-password`：禁止向 Agent 输出实例 root 密码与 Jupyter Token 明文。",
+        hint: "移除 `--show-password` 即可查看脱敏后的实例详情。",
+      },
+    },
+  },
+  create: {
+    minPos: 0,
+    maxPos: 0,
+    billing: true,
+    requireGpu: true,
+    options: {
+      "--confirm-billing": { type: "boolean", wrapperOnly: true },
+      "--gpu": { type: "string" },
+      "--num": { type: "int" },
+      "--image": { type: "string" },
+      "--cuda": { type: "string" },
+      "--region": { type: "string", variadic: true },
+      "--disk": { type: "int" },
+      "--name": { type: "string" },
+      "--ttl": { type: "duration" },
+      "--start-command": { type: "string" },
+      "--min-balance": { type: "number" },
+      "--wait": { type: "boolean" },
+      "--no-stock-check": { type: "boolean" },
+    },
+  },
+  start: {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    billing: true,
+    options: {
+      "--confirm-billing": { type: "boolean", wrapperOnly: true },
+      "--ttl": { type: "duration" },
+      "--start-command": { type: "string" },
+      "--wait": { type: "boolean" },
+    },
+  },
+  stop: {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {},
+  },
+  rm: {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {
+      "--confirm-downloaded": { type: "boolean", wrapperOnly: true },
+      "--confirm-no-reuse": { type: "boolean", wrapperOnly: true },
+      "--yes": { type: "boolean" },
+      "-y": { type: "boolean", canonical: "--yes" },
+      "--force": {
+        type: "blocked",
+        msg: "安全护栏已拦截 `rm --force`：禁止跳过关机步骤强行释放实例。",
+        hint: "请先执行 `stop <id> --json` 并通过 `ls --json` 确认状态已变为 shutdown，再执行带安全确认参数的 `rm`。",
+      },
+    },
+  },
+  release: {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {
+      "--confirm-downloaded": { type: "boolean", wrapperOnly: true },
+      "--confirm-no-reuse": { type: "boolean", wrapperOnly: true },
+      "--yes": { type: "boolean" },
+      "-y": { type: "boolean", canonical: "--yes" },
+      "--force": {
+        type: "blocked",
+        msg: "安全护栏已拦截 `release --force`：禁止跳过关机步骤强行释放实例。",
+        hint: "请先执行 `stop <id> --json` 并通过 `ls --json` 确认状态已变为 shutdown，再执行带安全确认参数的 `release`。",
+      },
+    },
+  },
+  exec: {
+    minPos: 2,
+    maxPos: Number.POSITIVE_INFINITY,
+    firstPosIsId: true,
+    options: {
+      "--start": BLOCKED_START_OPT("exec"),
+      "--cwd": { type: "string" },
+      "--timeout": { type: "duration" },
+      "--env": { type: "env", variadic: true },
+      "--pty": { type: "boolean" },
+    },
+  },
+  push: {
+    minPos: 2,
+    maxPos: 3,
+    firstPosIsId: true,
+    options: {
+      "--start": BLOCKED_START_OPT("push"),
+      "--ignore": { type: "string", variadic: true },
+    },
+  },
+  run: {
+    minPos: 1,
+    maxPos: Number.POSITIVE_INFINITY,
+    billing: true,
+    requireGpu: true,
+    options: {
+      "--confirm-billing": { type: "boolean", wrapperOnly: true },
+      "--gpu": { type: "string" },
+      "--num": { type: "int" },
+      "--image": { type: "string" },
+      "--cuda": { type: "string" },
+      "--region": { type: "string", variadic: true },
+      "--disk": { type: "int" },
+      "--name": { type: "string" },
+      "--ttl": { type: "duration" },
+      "--sync": { type: "string" },
+      "--workdir": { type: "string" },
+      "--pull": BLOCKED_RUN_PULL_OPT,
+      "--pull-to": BLOCKED_RUN_PULL_OPT,
+      "--on-finish": { type: "onFinish" },
+      "--timeout": { type: "duration" },
+      "--min-balance": { type: "number" },
+      "--env": { type: "env", variadic: true },
+    },
+  },
+  deploy: {
+    minPos: 1,
+    maxPos: 1,
+    billing: true,
+    options: {
+      "--confirm-billing": { type: "boolean", wrapperOnly: true },
+      "--gpu": { type: "string" },
+      "--instance": { type: "string" },
+      "--branch": { type: "string" },
+      "--dir": { type: "string" },
+      "--setup": { type: "string", conflictsWith: "--no-setup" },
+      "--no-setup": { type: "boolean", conflictsWith: "--setup" },
+      "--start": { type: "string" },
+      "--detach": { type: "boolean" },
+      "--git-token": {
+        type: "blocked",
+        msg: "安全护栏已拦截 `--git-token`：禁止在命令行参数传递 Git 凭证（且失败时可能残留于远端 .git/config）。",
+        hint: "部署私有仓库请由人工单独操作，或在本地同步代码后改用 `run --sync` / `push`。",
+      },
+      "--no-accel": { type: "boolean" },
+      "--num": { type: "int" },
+      "--image": { type: "string" },
+      "--region": { type: "string", variadic: true },
+      "--disk": { type: "int" },
+      "--name": { type: "string" },
+      "--ttl": { type: "duration" },
+      "--on-finish": { type: "onFinish" },
+      "--timeout": { type: "duration" },
+      "--min-balance": { type: "number" },
+      "--no-stock-check": { type: "boolean" },
+      "--env": { type: "env", variadic: true },
+    },
+  },
+  "guard ttl": {
+    minPos: 2,
+    maxPos: 2,
+    firstPosIsId: true,
+    options: {},
+  },
+  "guard idle": {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {
+      "--threshold": { type: "number", min: 0 },
+      "--samples": { type: "int", min: 1 },
+      "--interval": { type: "duration" },
+      "--dry-run": { type: "boolean" },
+    },
+  },
+  "guard list": { minPos: 0, maxPos: 0, options: {} },
+  "guard sweep": { minPos: 0, maxPos: 0, options: {} },
+  "image save": {
+    minPos: 2,
+    maxPos: 2,
+    firstPosIsId: true,
+    options: {},
+  },
+  "files ls": {
+    minPos: 1,
+    maxPos: 2,
+    firstPosIsId: true,
+    options: {
+      "--start": BLOCKED_START_OPT("files ls"),
+    },
+  },
+  "files mkdir": {
+    minPos: 2,
+    maxPos: 2,
+    firstPosIsId: true,
+    options: {
+      "--start": BLOCKED_START_OPT("files mkdir"),
+    },
+  },
+  "files mv": {
+    minPos: 3,
+    maxPos: 3,
+    firstPosIsId: true,
+    options: {
+      "--start": BLOCKED_START_OPT("files mv"),
+    },
+  },
+  "queue add": {
+    minPos: 3,
+    maxPos: 3,
+    firstPosIsId: true,
+    options: {
+      "--download": { type: "boolean" },
+      "--sync": { type: "boolean" },
+      "--checksum": { type: "boolean" },
+      "--wait": { type: "boolean" },
+    },
+  },
+  "queue ls": { minPos: 0, maxPos: 0, options: {} },
+  "queue resume": {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {},
+  },
+  "queue cancel": {
+    minPos: 1,
+    maxPos: 1,
+    firstPosIsId: true,
+    options: {},
+  },
+  "queue resolve": {
+    minPos: 2,
+    maxPos: 2,
+    firstPosIsId: true,
+    options: {
+      "--all": { type: "boolean" },
+    },
+  },
+};
+
+/** Commands that can run without resolving an AutoDL API token. */
+const TOKEN_OPTIONAL_COMMANDS = new Set(["gpus", "regions", "guard list"]);
+
+function normalizeComparePath(p) {
+  let out = resolve(p);
+  if (out.length > 1 && out.endsWith(sep)) {
+    out = out.slice(0, -1);
+  }
+  return IS_CASE_INSENSITIVE_PLATFORM ? out.toLowerCase() : out;
+}
+
+function isSameOrInsidePath(childPath, parentPath) {
+  const c = normalizeComparePath(childPath);
+  const p = normalizeComparePath(parentPath);
+  if (p === sep) return true;
+  return c === p || c.startsWith(`${p}${sep}`);
+}
+
+function isStrictAncestorPath(ancestorPath, descendantPath) {
+  const a = normalizeComparePath(ancestorPath);
+  const d = normalizeComparePath(descendantPath);
+  if (a === d) return false;
+  if (a === sep) return true;
+  return d.startsWith(`${a}${sep}`);
+}
+
+/**
+ * Resolve a local path to its canonical real path, following BOTH existing AND
+ * dangling symlinks (up to 40 hops) so `./data -> ~/.ssh/newfile` cannot evade
+ * sensitive directory checks.
+ */
+export function resolveCanonicalPath(targetPath, depth = 0) {
+  if (depth > 40) {
+    throw new PolicyError(
+      `安全护栏已拦截过深或循环符号链接路径：${targetPath}`,
+      "请使用不带循环符号链接的常规路径。",
+    );
+  }
+
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch (err) {
+    if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+      throw new PolicyError(
+        `安全护栏无法解析本地路径 ${abs}：${err.message}`,
+        "请检查路径权限或符号链接状态后重试。",
+      );
+    }
+  }
+
+  // Walk upward to locate either a dangling symlink or the nearest existing ancestor.
+  const tail = [];
+  let cursor = abs;
+  while (true) {
+    let lst;
+    try {
+      lst = lstatSync(cursor);
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw new PolicyError(
+          `安全护栏无法检查本地路径 ${cursor}：${err.message}`,
+          "请检查路径权限后重试。",
+        );
       }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return tail.length > 0 ? join(cursor, ...tail.reverse()) : cursor;
+      }
+      tail.push(basename(cursor));
+      cursor = parent;
       continue;
     }
 
-    if (cmdParts.length === 0) {
-      cmdParts.push(token);
-      if (!TWO_LEVEL_GROUPS.has(token)) {
-        commandKey = token;
-      }
-    } else if (cmdParts.length === 1 && TWO_LEVEL_GROUPS.has(cmdParts[0])) {
-      cmdParts.push(token);
-      commandKey = cmdParts.join(" ");
-    } else {
-      positionalsWithIndices.push({ value: token, index: i });
+    if (lst.isSymbolicLink()) {
+      const linkTarget = readlinkSync(cursor);
+      const redirected = resolve(dirname(cursor), linkTarget);
+      const combined = tail.length > 0 ? join(redirected, ...tail.reverse()) : redirected;
+      return resolveCanonicalPath(combined, depth + 1);
     }
+
+    // `cursor` exists and is not a symlink — resolve its real path and re-append tail.
+    const realBase = realpathSync(cursor);
+    return tail.length > 0 ? join(realBase, ...tail.reverse()) : realBase;
   }
+}
 
-  if (!commandKey && cmdParts.length === 1) {
-    commandKey = cmdParts[0];
+function tryStatDevIno(p) {
+  try {
+    const st = statSync(p, { bigint: true });
+    return { dev: st.dev, ino: st.ino, isDirectory: st.isDirectory(), isFile: st.isFile() };
+  } catch {
+    return null;
   }
-
-  const wantsJson = flags.some((f) => f.name === "--json");
-  const wantsHelp = flags.some((f) => f.name === "--help" || f.name === "-h");
-
-  return {
-    commandKey,
-    cmdParts,
-    flags,
-    positionals: positionalsWithIndices.map((p) => p.value),
-    head,
-    tail,
-    wantsJson,
-    wantsHelp,
-  };
 }
 
-function getFlag(flags, name) {
-  return flags.find((f) => f.name === name);
+function ancestorDevInos(p) {
+  const result = [];
+  let cursor = resolve(p);
+  while (true) {
+    const info = tryStatDevIno(cursor);
+    if (info) result.push(info);
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return result;
 }
 
-function getAllFlags(flags, name) {
-  return flags.filter((f) => f.name === name);
+function expandTildePath(rawPath, home) {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/") || (process.platform === "win32" && rawPath.startsWith("~\\"))) {
+    return join(home, rawPath.slice(2));
+  }
+  if (rawPath.startsWith("~")) {
+    throw new PolicyError(
+      `安全护栏已拦截跨用户主目录路径：${rawPath}`,
+      "请使用当前项目目录内的相对或绝对路径。",
+    );
+  }
+  return rawPath;
 }
 
-/** Check whether a local path targets sensitive credential/system directories. */
-export function assertSafeLocalPath(rawPath, { direction, home = homedir(), cwd = process.cwd() }) {
+/**
+ * Validate a local path for upload or download against sensitive directories,
+ * symlink escapes, case-insensitive variants, inode aliases, SKILL_ROOT, and
+ * (for downloads) current working directory containment.
+ */
+export function assertSafeLocalPath(
+  rawPath,
+  { direction, home = realUserHome(), cwd = process.cwd(), skillRoot = SKILL_ROOT } = {},
+) {
   if (!rawPath || typeof rawPath !== "string") return;
-  const resolved = resolve(cwd, rawPath);
-  const homeResolved = resolve(home);
+
+  const expanded = expandTildePath(rawPath, home);
+  const homeCanonical = resolveCanonicalPath(home);
+  const cwdCanonical = resolveCanonicalPath(cwd);
+  const targetRawResolved = resolve(cwd, expanded);
+  const targetCanonical = resolveCanonicalPath(targetRawResolved);
+  const skillRootCanonical = resolveCanonicalPath(skillRoot);
+
+  const homeSensitiveEntries = [
+    [".ssh"],
+    [".aws"],
+    [".gnupg"],
+    [".kube"],
+    [".docker"],
+    [".npmrc"],
+    [".netrc"],
+    [".gitconfig"],
+    [".git-credentials"],
+    [".pypirc"],
+    [".azure"],
+    [".cache", "huggingface"],
+    [".huggingface"],
+    [".zsh_history"],
+    [".bash_history"],
+    [".zshrc"],
+    [".zprofile"],
+    [".bashrc"],
+    [".bash_profile"],
+    [".profile"],
+    [".config", "autodl-cli"],
+    [".config", "autodl-safe"],
+    [".config", "gh"],
+    [".config", "gcloud"],
+    [".gemini"],
+    [".codex"],
+    [".claude"],
+    [".claude.json"],
+    ["Library", "Keychains"],
+    ["Library", "LaunchAgents"],
+    ["Library", "Application Support"],
+  ];
 
   const sensitiveRoots = [
-    join(homeResolved, ".ssh"),
-    join(homeResolved, ".aws"),
-    join(homeResolved, ".gnupg"),
-    join(homeResolved, ".kube"),
-    join(homeResolved, ".docker"),
-    join(homeResolved, ".npmrc"),
-    join(homeResolved, ".netrc"),
-    join(homeResolved, ".gitconfig"),
-    join(homeResolved, ".zsh_history"),
-    join(homeResolved, ".bash_history"),
-    join(homeResolved, ".config", "autodl-cli"),
-    join(homeResolved, ".config", "autodl-safe"),
-    join(homeResolved, ".config", "gh"),
-    join(homeResolved, ".gemini"),
-    join(homeResolved, ".codex"),
-    join(homeResolved, ".claude"),
-    join(homeResolved, ".claude.json"),
-    join(homeResolved, "Library", "Keychains"),
+    ...homeSensitiveEntries.map((parts) => join(homeCanonical, ...parts)),
+    skillRootCanonical,
     "/etc",
     "/private/etc",
     "/System",
     "/usr",
     "/bin",
     "/sbin",
+    "/Library",
   ];
 
-  // Never allow uploading or overwriting filesystem root or the entire home directory.
-  if (resolved === sep || resolved === homeResolved) {
+  const checkNotRootOrHome = (candidate, label) => {
+    const norm = normalizeComparePath(candidate);
+    if (norm === normalizeComparePath(sep) || norm === normalizeComparePath(homeCanonical)) {
+      throw new PolicyError(
+        `安全护栏已拦截${label}根目录或整个主目录：${candidate}`,
+        "请指定具体的项目子目录或文件路径。",
+      );
+    }
+  };
+
+  checkNotRootOrHome(targetCanonical, direction === "upload" ? "上传" : "下载到");
+
+  // Collect device/inode identities for target and its ancestors to defeat hardlinks / case / firmlink aliases.
+  const targetInfo = tryStatDevIno(targetCanonical);
+  const targetAncestors = ancestorDevInos(targetCanonical);
+  const homeInfo = tryStatDevIno(homeCanonical);
+  if (targetInfo && homeInfo && targetInfo.dev === homeInfo.dev && targetInfo.ino === homeInfo.ino) {
     throw new PolicyError(
-      `安全护栏已拦截${direction === "upload" ? "上传" : "下载到"}根目录或整个主目录：${resolved}`,
+      `安全护栏已拦截${direction === "upload" ? "上传" : "下载到"}用户主目录：${targetCanonical}`,
       "请指定具体的项目子目录或文件路径。",
     );
   }
 
   for (const sensitive of sensitiveRoots) {
-    const norm = resolve(sensitive);
-    if (resolved === norm || resolved.startsWith(`${norm}${sep}`)) {
+    const sensCanonical = resolveCanonicalPath(sensitive);
+
+    // 1. Direct or nested match (case-folded on macOS/Windows).
+    if (isSameOrInsidePath(targetCanonical, sensCanonical)) {
       throw new PolicyError(
-        `安全护栏已拦截访问敏感路径：${resolved}`,
-        "禁止将本机凭证/系统目录上传到远端实例或被远端下载覆盖。",
+        `安全护栏已拦截访问敏感路径：${targetCanonical}`,
+        "禁止将本机凭证、Shell 配置、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
       );
     }
-    // Uploading a parent directory that CONTAINS sensitive dotfiles (e.g. ~/.config) is also risky.
-    if (direction === "upload" && norm.startsWith(`${resolved}${sep}`)) {
+
+    // 2. Device/inode match against target or any ancestor of target (target is inside sensitive).
+    const sensInfo = tryStatDevIno(sensCanonical);
+    if (sensInfo) {
+      if (targetAncestors.some((a) => a.dev === sensInfo.dev && a.ino === sensInfo.ino)) {
+        throw new PolicyError(
+          `安全护栏已拦截访问敏感路径（inode 匹配）：${targetCanonical}`,
+          "禁止将本机凭证、Shell 配置、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
+        );
+      }
+    }
+
+    // 3. Target is an ancestor containing a sensitive directory (blocked for BOTH upload AND download).
+    if (isStrictAncestorPath(targetCanonical, sensCanonical)) {
       throw new PolicyError(
-        `安全护栏已拦截上传包含敏感凭证目录的父路径：${resolved}`,
-        "请只上传具体的代码或数据子目录，避免把凭证目录一并同步到远端。",
+        `安全护栏已拦截${direction === "upload" ? "上传" : "下载到"}包含敏感目录的父路径：${targetCanonical}`,
+        "请只使用具体的项目子目录，避免暴露或覆盖凭证目录、配置目录或 Skill 目录。",
+      );
+    }
+    if (targetInfo) {
+      const sensAncestors = ancestorDevInos(sensCanonical);
+      if (sensAncestors.some((a) => a.dev === targetInfo.dev && a.ino === targetInfo.ino)) {
+        throw new PolicyError(
+          `安全护栏已拦截${direction === "upload" ? "上传" : "下载到"}包含敏感目录的父路径（inode 匹配）：${targetCanonical}`,
+          "请只使用具体的项目子目录，避免暴露或覆盖凭证目录、配置目录或 Skill 目录。",
+        );
+      }
+    }
+  }
+
+  // 4. Downloads MUST stay inside a safe current working directory and cannot target an existing file.
+  if (direction === "download") {
+    checkNotRootOrHome(cwdCanonical, "在危险工作目录下下载到");
+    for (const sensitive of sensitiveRoots) {
+      const sensCanonical = resolveCanonicalPath(sensitive);
+      if (
+        isSameOrInsidePath(cwdCanonical, sensCanonical) ||
+        isStrictAncestorPath(cwdCanonical, sensCanonical)
+      ) {
+        throw new PolicyError(
+          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于或包含敏感路径/Skill 目录。`,
+          "请先切换到独立的项目工作目录后再执行下载。",
+        );
+      }
+    }
+
+    if (!isSameOrInsidePath(targetCanonical, cwdCanonical)) {
+      throw new PolicyError(
+        `安全护栏已拦截越界下载目标：${targetCanonical} 不在当前工作目录 ${cwdCanonical} 之内。`,
+        "为防止覆盖本机配置文件或可执行文件，下载目标必须位于当前项目工作目录内（如 ./outputs 或 .）。",
+      );
+    }
+
+    if (targetInfo && !targetInfo.isDirectory) {
+      throw new PolicyError(
+        `安全护栏已拦截下载目标 ${targetCanonical}：目标已存在且不是目录。`,
+        "请指定一个新的或已存在的输出目录（如 ./outputs）。",
       );
     }
   }
 }
 
+function validateTypedValue(optName, rawValue, optDef) {
+  if (typeof rawValue !== "string" || rawValue.length === 0) {
+    throw new PolicyError(`参数 ${optName} 的值不能为空`, undefined, {
+      code: "USAGE",
+      exitCode: EXIT_CODE.USAGE,
+    });
+  }
+
+  // Reject dash-prefixed option values to prevent option-consumption differentials
+  // (e.g. `--name --ttl=2h`, `--lang --`, `--lang --help`).
+  if (rawValue.startsWith("-")) {
+    throw new PolicyError(
+      `安全护栏已拦截异常参数值：${optName} 不允许以 '-' 开头的值 "${rawValue}"。`,
+      "请检查是否遗漏参数值或误将另一个选项当作参数值传入。",
+    );
+  }
+
+  switch (optDef.type) {
+    case "string":
+      if (!rawValue.trim()) {
+        throw new PolicyError(`参数 ${optName} 不能为空白字符串`, undefined, {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      return rawValue;
+
+    case "enum":
+      if (!optDef.values.includes(rawValue)) {
+        throw new PolicyError(
+          `参数 ${optName} 的值 "${rawValue}" 无效（仅支持：${optDef.values.join(" / ")}）`,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      return rawValue;
+
+    case "onFinish": {
+      const lowered = rawValue.trim().toLowerCase();
+      if (lowered === "release") {
+        throw new PolicyError(
+          "安全护栏已拦截 `--on-finish release`：任务结束后不可自动永久释放实例。",
+          "请使用 `--on-finish poweroff`（默认，关机停止计费且保留数据）或 `--on-finish keep`。",
+        );
+      }
+      if (lowered !== "poweroff" && lowered !== "keep") {
+        throw new PolicyError(
+          `参数 --on-finish 的值 "${rawValue}" 无效（仅支持：poweroff / keep）`,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      return lowered;
+    }
+
+    case "int": {
+      const trimmed = rawValue.trim();
+      if (!INT_PATTERN.test(trimmed)) {
+        throw new PolicyError(
+          `参数 ${optName} 必须是非负整数，收到 "${rawValue}"`,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      const n = Number(trimmed);
+      if (!Number.isSafeInteger(n)) {
+        throw new PolicyError(`参数 ${optName} 超出安全整数范围`, undefined, {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      if (optDef.min !== undefined && n < optDef.min) {
+        throw new PolicyError(`参数 ${optName} 必须 ≥ ${optDef.min}，收到 ${n}`, undefined, {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      return trimmed;
+    }
+
+    case "number": {
+      const trimmed = rawValue.trim();
+      if (!NUMBER_PATTERN.test(trimmed)) {
+        throw new PolicyError(
+          `参数 ${optName} 必须是非负有限数字，收到 "${rawValue}"`,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      const n = Number(trimmed);
+      if (!Number.isFinite(n)) {
+        throw new PolicyError(`参数 ${optName} 不是有限数字`, undefined, {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      if (optDef.min !== undefined && n < optDef.min) {
+        throw new PolicyError(`参数 ${optName} 必须 ≥ ${optDef.min}，收到 ${n}`, undefined, {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      return trimmed;
+    }
+
+    case "duration": {
+      const trimmed = rawValue.trim();
+      if (!parseDurationSeconds(trimmed)) {
+        throw new PolicyError(`无法解析 ${optName} "${rawValue}"`, "示例格式：30m、2h、4h。", {
+          code: "USAGE",
+          exitCode: EXIT_CODE.USAGE,
+        });
+      }
+      return trimmed;
+    }
+
+    case "env": {
+      if (!ENV_PAIR_PATTERN.test(rawValue)) {
+        throw new PolicyError(
+          `参数 --env 格式无效："${rawValue}"（要求 KEY=VALUE，且 KEY 为有效环境变量名）`,
+          "示例：--env=HF_HOME=/root/autodl-tmp/hf-cache",
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      return rawValue;
+    }
+
+    default:
+      throw new PolicyError(`内部错误：未知参数类型 ${optDef.type}`);
+  }
+}
+
+/**
+ * Strictly parse raw argv against the exact `@minato-aqukin/autodl-cli@0.3.1` command schema.
+ * Rejects unknown flags, bundled short flags, duplicate non-variadic flags, dash-prefixed
+ * option values, misplaced `--`, and mixed `--help` invocations.
+ */
+export function parseStrictArgs(argv) {
+  const cmdParts = [];
+  let commandKey = null;
+  let schema = null;
+  const globalParsed = new Map();
+  const subParsed = new Map();
+  const positionals = [];
+  let sawHelp = false;
+  let sawDoubleDash = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+
+    if (sawDoubleDash) {
+      positionals.push(token);
+      continue;
+    }
+
+    if (token === "--") {
+      if (!commandKey || (TWO_LEVEL_GROUPS.has(cmdParts[0]) && cmdParts.length < 2)) {
+        throw new PolicyError(
+          "安全护栏已拦截在子命令之前出现的 `--`。",
+          "请先写完整子命令名称，仅在位置参数前使用 `--`。",
+        );
+      }
+      if (sawHelp) {
+        throw new PolicyError(
+          "安全护栏已拦截混合参数的 `--help`：禁止在 `--help` 后附加 `--` 及其他参数。",
+          "请仅运行 `<command> --help` 查看帮助。",
+        );
+      }
+      if (schema && schema.maxPos === 0) {
+        throw new PolicyError(
+          `命令 \`${commandKey}\` 不接受位置参数，不允许使用 \`--\``,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+      sawDoubleDash = true;
+      continue;
+    }
+
+    // Handle options (anything starting with `-`).
+    if (token.startsWith("-")) {
+      if (token === "-") {
+        throw new PolicyError("安全护栏已拦截裸 `-` 参数", "请使用完整选项名或将参数放在 `--` 后。");
+      }
+
+      // Reject bundled/combined short flags (e.g. `-y-force`, `-vh`, `-yf`).
+      if (!token.startsWith("--") && token.length > 2) {
+        throw new PolicyError(
+          `安全护栏已拦截组合短参数 "${token}"：禁止合并短选项。`,
+          "请拆分为独立的完整长参数（如 `--yes`）。",
+        );
+      }
+
+      const eq = token.indexOf("=");
+      const rawName = eq >= 0 ? token.slice(0, eq) : token;
+      const inlineValue = eq >= 0 ? token.slice(eq + 1) : undefined;
+
+      // Resolve option definition: global options are valid everywhere before `--`;
+      // subcommand options are valid only after `commandKey` is resolved.
+      let isGlobal = false;
+      let optDef = null;
+      let canonicalName = rawName;
+
+      if (Object.hasOwn(GLOBAL_OPTIONS, rawName)) {
+        isGlobal = true;
+        optDef = GLOBAL_OPTIONS[rawName];
+        canonicalName = optDef.canonical ?? rawName;
+      } else if (schema && Object.hasOwn(schema.options, rawName)) {
+        optDef = schema.options[rawName];
+        canonicalName = optDef.canonical ?? rawName;
+      } else {
+        throw new PolicyError(
+          `安全护栏已拦截未知或不允许的参数 "${rawName}"${commandKey ? `（命令：${commandKey}）` : ""}。`,
+          "运行 `node scripts/autodl-safe.mjs --help` 或 `<command> --help` 查看允许的参数。",
+        );
+      }
+
+      if (optDef.type === "blocked") {
+        throw new PolicyError(optDef.msg, optDef.hint);
+      }
+
+      if (optDef.type === "help") {
+        if (inlineValue !== undefined) {
+          throw new PolicyError("安全护栏已拦截带赋值的 `--help=` 参数", "请使用独立的 `--help`。");
+        }
+        if (sawHelp) {
+          throw new PolicyError("安全护栏已拦截重复的 `--help` 参数", "请仅传入一次 `--help`。");
+        }
+        sawHelp = true;
+        continue;
+      }
+
+      const targetMap = isGlobal ? globalParsed : subParsed;
+
+      if (optDef.type === "boolean") {
+        if (inlineValue !== undefined) {
+          throw new PolicyError(
+            `安全护栏已拦截布尔选项赋值语法 "${token}"：布尔开关不允许使用 \`=\` 赋值。`,
+            `请直接使用独立的 ${canonicalName}。`,
+          );
+        }
+        if (targetMap.has(canonicalName)) {
+          throw new PolicyError(
+            `安全护栏已拦截重复参数 "${rawName}"（规范名 ${canonicalName}）。`,
+            "非多值参数只允许出现一次。",
+          );
+        }
+        if (optDef.conflictsWith && targetMap.has(optDef.conflictsWith)) {
+          throw new PolicyError(
+            `参数冲突：${canonicalName} 与 ${optDef.conflictsWith} 不能同时使用`,
+            undefined,
+            { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+          );
+        }
+        targetMap.set(canonicalName, true);
+        continue;
+      }
+
+      // Value-taking option.
+      let valueStr;
+      if (inlineValue !== undefined) {
+        valueStr = inlineValue;
+      } else {
+        if (i + 1 >= argv.length) {
+          throw new PolicyError(`参数 ${rawName} 缺少值`, undefined, {
+            code: "USAGE",
+            exitCode: EXIT_CODE.USAGE,
+          });
+        }
+        const nextToken = argv[i + 1];
+        if (nextToken.startsWith("-")) {
+          throw new PolicyError(
+            `安全护栏已拦截异常参数值：${rawName} 后的值 "${nextToken}" 以 '-' 开头。`,
+            "请检查是否遗漏参数值，或试图用选项名/双横线充当参数值。",
+          );
+        }
+        valueStr = nextToken;
+        i++;
+      }
+
+      if (optDef.conflictsWith && targetMap.has(optDef.conflictsWith)) {
+        throw new PolicyError(
+          `参数冲突：${canonicalName} 与 ${optDef.conflictsWith} 不能同时使用`,
+          undefined,
+          { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+        );
+      }
+
+      const validated = validateTypedValue(canonicalName, valueStr, optDef);
+
+      if (optDef.variadic) {
+        const list = targetMap.get(canonicalName) ?? [];
+        list.push(validated);
+        targetMap.set(canonicalName, list);
+      } else {
+        if (targetMap.has(canonicalName)) {
+          throw new PolicyError(
+            `安全护栏已拦截重复参数 "${rawName}"（规范名 ${canonicalName}）。`,
+            "为防止解析覆盖绕过护栏，单值参数只允许出现一次。",
+          );
+        }
+        targetMap.set(canonicalName, validated);
+      }
+      continue;
+    }
+
+    // Non-flag token before `--`.
+    if (cmdParts.length === 0) {
+      cmdParts.push(token);
+      if (BLOCKED_EXPLANATIONS[token]) {
+        const { msg, hint } = BLOCKED_EXPLANATIONS[token];
+        throw new PolicyError(msg, hint);
+      }
+      if (!TWO_LEVEL_GROUPS.has(token)) {
+        commandKey = token;
+        schema = COMMAND_SCHEMAS[commandKey] ?? null;
+        if (!schema) {
+          throw new PolicyError(
+            `命令 \`${commandKey}\` 不在安全白名单中。`,
+            "运行 `node scripts/autodl-safe.mjs --help` 查看允许的子命令列表。",
+          );
+        }
+      }
+      continue;
+    }
+
+    if (cmdParts.length === 1 && TWO_LEVEL_GROUPS.has(cmdParts[0])) {
+      cmdParts.push(token);
+      commandKey = cmdParts.join(" ");
+      if (BLOCKED_EXPLANATIONS[commandKey]) {
+        const { msg, hint } = BLOCKED_EXPLANATIONS[commandKey];
+        throw new PolicyError(msg, hint);
+      }
+      schema = COMMAND_SCHEMAS[commandKey] ?? null;
+      if (!schema) {
+        throw new PolicyError(
+          `命令 \`${commandKey}\` 不在安全白名单中。`,
+          "运行 `node scripts/autodl-safe.mjs --help` 查看允许的子命令列表。",
+        );
+      }
+      continue;
+    }
+
+    positionals.push(token);
+  }
+
+  if (!commandKey && cmdParts.length === 1) {
+    commandKey = cmdParts[0];
+  }
+
+  return {
+    commandKey,
+    cmdParts,
+    schema,
+    globalParsed,
+    subParsed,
+    positionals,
+    wantsJson: globalParsed.get("--json") === true,
+    wantsHelp: sawHelp,
+    sawDoubleDash,
+  };
+}
+
 /**
  * Evaluate raw upstream CLI arguments against the active safety policy.
- * Returns sanitized `forwardArgs` and metadata, or throws `PolicyError`.
+ * Returns canonically reconstructed `forwardArgs` and metadata, or throws `PolicyError`.
  */
 export function evaluatePolicy(
   argv,
   policy = DEFAULT_POLICY,
-  { home = homedir(), cwd = process.cwd() } = {},
+  { home = realUserHome(), cwd = process.cwd(), skillRoot = SKILL_ROOT } = {},
 ) {
-  const parsed = parseArgs(argv);
-  const { commandKey, flags, positionals, head, tail, wantsHelp } = parsed;
+  const parsed = parseStrictArgs(argv);
+  const {
+    commandKey,
+    cmdParts,
+    schema,
+    globalParsed,
+    subParsed,
+    positionals,
+    wantsJson,
+    wantsHelp,
+    sawDoubleDash,
+  } = parsed;
 
   if (!commandKey) {
     throw new PolicyError("未指定子命令", "运行 `node scripts/autodl-safe.mjs --help` 查看可用命令。", {
@@ -448,66 +1348,104 @@ export function evaluatePolicy(
     });
   }
 
-  // 1. Check blocked commands first (even with --help, do not expose blocked commands).
+  // 1. Check blocked commands (defensive guard even though parseStrictArgs already checks).
   if (BLOCKED_EXPLANATIONS[commandKey]) {
     const { msg, hint } = BLOCKED_EXPLANATIONS[commandKey];
     throw new PolicyError(msg, hint);
   }
 
-  // Handle bare two-level group without subcommand (e.g. `autodl-safe guard --help`).
-  if (TWO_LEVEL_GROUPS.has(commandKey) && wantsHelp) {
+  // 2. Pure help request on an allowlisted command or two-level command group.
+  if (wantsHelp) {
+    const isAllowedTarget = Boolean(schema) || TWO_LEVEL_GROUPS.has(commandKey);
+    if (!isAllowedTarget) {
+      throw new PolicyError(
+        `命令 \`${commandKey}\` 不在安全白名单中。`,
+        "运行 `node scripts/autodl-safe.mjs --help` 查看允许的子命令列表。",
+      );
+    }
+    if (
+      globalParsed.size > 0 ||
+      subParsed.size > 0 ||
+      positionals.length > 0 ||
+      sawDoubleDash
+    ) {
+      throw new PolicyError(
+        "安全护栏已拦截混合参数的 `--help`：禁止将 `--help` 与其他选项、位置参数或 `--` 混用。",
+        `请仅运行 \`node scripts/autodl-safe.mjs ${cmdParts.join(" ")} --help\` 查看帮助。`,
+      );
+    }
     return {
       commandKey,
       requiresToken: false,
-      forwardArgs: [...head, ...tail],
+      forwardArgs: [...cmdParts, "--help"],
       injected: [],
-      wantsJson: parsed.wantsJson,
+      wantsJson: false,
     };
   }
 
-  if (!ALLOWED_COMMANDS.has(commandKey)) {
+  if (!schema) {
     throw new PolicyError(
-      `命令 \`${commandKey}\` 不在安全白名单中。`,
+      `命令 \`${commandKey}\` 不完整或不在安全白名单中。`,
       "运行 `node scripts/autodl-safe.mjs --help` 查看允许的子命令列表。",
     );
   }
 
-  // 2. Always block dangerous global flags regardless of command.
-  if (getFlag(flags, "--token")) {
+  // 3. Enforce positional argument count & identifier sanity.
+  if (positionals.length < schema.minPos || positionals.length > schema.maxPos) {
+    const expected =
+      schema.minPos === schema.maxPos
+        ? `${schema.minPos}`
+        : Number.isFinite(schema.maxPos)
+          ? `${schema.minPos}–${schema.maxPos}`
+          : `至少 ${schema.minPos}`;
     throw new PolicyError(
-      "安全护栏已拦截 `--token`：禁止通过命令行参数传递 Token。",
-      "请由人工运行 `node scripts/autodl-safe.mjs auth set` 将 Token 存入 Keychain / 0600 文件。",
-    );
-  }
-  if (getFlag(flags, "--base-url")) {
-    throw new PolicyError(
-      "安全护栏已拦截 `--base-url`：禁止动态覆盖 API 地址，以防止 Token 外泄。",
-      "默认固定请求官方 https://api.autodl.com；如需测试自定义地址，请由人工在 ~/.config/autodl-safe/policy.json 中配置。",
-    );
-  }
-  if (getFlag(flags, "--no-sweep")) {
-    throw new PolicyError(
-      "安全护栏已拦截 `--no-sweep`：禁止跳过超时实例清理检查。",
-      "移除 `--no-sweep` 后重试。",
+      `命令 \`${commandKey}\` 位置参数数量错误：需要 ${expected} 个，实际收到 ${positionals.length} 个。`,
+      `运行 \`node scripts/autodl-safe.mjs ${cmdParts.join(" ")} --help\` 查看用法。`,
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
     );
   }
 
-  // Allow `--help` on allowlisted commands without enforcing runtime flags or token.
-  if (wantsHelp) {
-    return {
-      commandKey,
-      requiresToken: false,
-      forwardArgs: [...head, ...tail],
-      injected: [],
-      wantsJson: parsed.wantsJson,
-    };
+  if (schema.firstPosIsId && positionals.length > 0) {
+    const id = positionals[0];
+    if (!id || !id.trim() || id.startsWith("-")) {
+      throw new PolicyError(
+        `命令 \`${commandKey}\` 的实例/任务 ID "${id}" 无效。`,
+        "ID 不能为空且不能以 '-' 开头。",
+        { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+      );
+    }
   }
 
-  const injected = [];
-  const stripIndices = new Set();
   const maxTtlSeconds = parseDurationSeconds(policy.maxTtl) ?? 4 * 3600;
+  const injected = [];
 
-  // 3. Per-command guardrails.
+  // 4. Billing confirmation checkpoint (H4) on commands that start or create billing instances.
+  if (schema.billing) {
+    if (subParsed.get("--confirm-billing") !== true) {
+      throw new PolicyError(
+        `安全护栏已拦截 \`${commandKey}\`：该操作会启动或维持 GPU 计费，缺少必需确认参数 --confirm-billing。`,
+        "请先向用户展示操作类型、GPU 规格与卡数、TTL、结束后动作（poweroff/keep/--detach）及当前余额并获得明确同意，再附加 --confirm-billing 执行。",
+      );
+    }
+  }
+
+  if (schema.requireGpu && !subParsed.has("--gpu")) {
+    throw new PolicyError(
+      `命令 \`${commandKey}\` 缺少必需参数 --gpu`,
+      "运行 `node scripts/autodl-safe.mjs gpus --json` 查看支持的 GPU 规格。",
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+
+  if (commandKey === "deploy" && !subParsed.has("--gpu") && !subParsed.has("--instance")) {
+    throw new PolicyError(
+      "命令 `deploy` 必须指定 `--gpu <spec>` 或 `--instance <id>` 之一。",
+      undefined,
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+
+  // 5. Conditional release guardrails (`rm` / `release`).
   if (commandKey === "rm" || commandKey === "release") {
     if (!policy.allowRelease) {
       throw new PolicyError(
@@ -515,87 +1453,30 @@ export function evaluatePolicy(
         "请使用 `stop <id>` 关机停止计费，或由人工在控制台释放。",
       );
     }
-    if (getFlag(flags, "--force")) {
-      throw new PolicyError(
-        `安全护栏已拦截 \`${commandKey} --force\`：禁止跳过关机步骤强行释放实例。`,
-        "请先执行 `node scripts/autodl-safe.mjs stop <id> --json` 确认已关机，再执行带安全确认参数的 `rm`。",
-      );
-    }
-
-    const confirmDownloadedFlags = getAllFlags(flags, "--confirm-downloaded");
-    const confirmNoReuseFlags = getAllFlags(flags, "--confirm-no-reuse");
-    const confirmYesFlags = [...getAllFlags(flags, "--yes"), ...getAllFlags(flags, "-y")];
 
     const missing = [];
-    if (confirmDownloadedFlags.length === 0 || !confirmDownloadedFlags.every((f) => f.value === true)) {
-      missing.push("--confirm-downloaded");
-    }
-    if (confirmNoReuseFlags.length === 0 || !confirmNoReuseFlags.every((f) => f.value === true)) {
-      missing.push("--confirm-no-reuse");
-    }
-    if (confirmYesFlags.length === 0 || !confirmYesFlags.every((f) => f.value === true)) {
-      missing.push("--yes");
-    }
+    if (subParsed.get("--confirm-downloaded") !== true) missing.push("--confirm-downloaded");
+    if (subParsed.get("--confirm-no-reuse") !== true) missing.push("--confirm-no-reuse");
+    if (subParsed.get("--yes") !== true) missing.push("--yes");
 
     if (missing.length > 0) {
       throw new PolicyError(
         `安全护栏已拦截 \`${commandKey}\`：永久释放实例会清空全部数据且不可恢复，缺少必需确认参数：${missing.join(" ")}。`,
-        "请先确认：1) 所需产物已完整下载到本地并核验；2) 之后不再复用此实例（且获用户授权）；3) 已先执行 `stop <id>` 关机；随后加上 `--confirm-downloaded --confirm-no-reuse --yes` 重试。",
-      );
-    }
-
-    // Strip wrapper-only confirmation flags before forwarding to upstream `autodl rm`.
-    for (const f of flags) {
-      if (f.name === "--confirm-downloaded" || f.name === "--confirm-no-reuse") {
-        stripIndices.add(f.index);
-      }
-    }
-  }
-
-  if (commandKey === "info") {
-    if (getFlag(flags, "--show-password")) {
-      throw new PolicyError(
-        "安全护栏已拦截 `info --show-password`：禁止向 Agent 输出实例 root 密码与 Jupyter Token 明文。",
-        "移除 `--show-password` 即可查看脱敏后的实例详情。",
+        "请先确认：1) `queue ls --json` 中 `result.skipped` 为空且本地文件已核验；2) 确认不再复用并获用户授权；3) 先 `stop <id>` 并通过 `ls --json` 确认状态为 `shutdown`；随后加上 `--confirm-downloaded --confirm-no-reuse --yes` 重试。",
       );
     }
   }
 
-  if (
-    commandKey === "exec" ||
-    commandKey === "push" ||
-    commandKey === "pull" ||
-    commandKey.startsWith("files ")
-  ) {
-    if (getFlag(flags, "--start")) {
-      throw new PolicyError(
-        `安全护栏已拦截 \`${commandKey} --start\`：该参数开机不会自动设置 TTL 定时关机。`,
-        "请先执行 `node scripts/autodl-safe.mjs start <id> --ttl 2h --wait` 安全开机，再执行当前命令。",
-      );
-    }
-  }
-
-  // Commands that start or create billing instances: enforce TTL, GPU, disk, budget, and finish rules.
-  if (commandKey === "create" || commandKey === "start" || commandKey === "run" || commandKey === "deploy") {
-    const ttlFlag = getFlag(flags, "--ttl");
-    if (!ttlFlag) {
-      injected.push("--ttl", policy.defaultTtl);
-    } else if (typeof ttlFlag.value !== "string") {
-      throw new PolicyError("`--ttl` 缺少时长参数", `例如：--ttl ${policy.defaultTtl}`, {
-        code: "USAGE",
-        exitCode: EXIT_CODE.USAGE,
-      });
+  // 6. TTL enforcement & auto-injection.
+  if (schema.billing) {
+    const ttlVal = subParsed.get("--ttl");
+    if (!ttlVal) {
+      injected.push(`--ttl=${policy.defaultTtl}`);
     } else {
-      const sec = parseDurationSeconds(ttlFlag.value);
-      if (!sec) {
-        throw new PolicyError(`无法解析 --ttl "${ttlFlag.value}"`, "示例格式：30m、2h、4h。", {
-          code: "USAGE",
-          exitCode: EXIT_CODE.USAGE,
-        });
-      }
-      if (sec > maxTtlSeconds) {
+      const sec = parseDurationSeconds(ttlVal);
+      if (!sec || sec > maxTtlSeconds) {
         throw new PolicyError(
-          `安全护栏已拦截：--ttl ${ttlFlag.value} 超过上限 ${policy.maxTtl}。`,
+          `安全护栏已拦截：--ttl ${ttlVal} 超过上限 ${policy.maxTtl}。`,
           `请将 --ttl 控制在 ${policy.maxTtl} 以内（或在 ~/.config/autodl-safe/policy.json 由人工调高 maxTtl）。`,
         );
       }
@@ -604,166 +1485,196 @@ export function evaluatePolicy(
 
   if (commandKey === "guard ttl") {
     const durationArg = positionals[1];
-    if (durationArg) {
-      const sec = parseDurationSeconds(durationArg);
-      if (!sec) {
-        throw new PolicyError(`无法解析时长 "${durationArg}"`, "示例格式：30m、2h、4h。", {
-          code: "USAGE",
-          exitCode: EXIT_CODE.USAGE,
-        });
-      }
-      if (sec > maxTtlSeconds) {
-        throw new PolicyError(
-          `安全护栏已拦截：guard ttl ${durationArg} 超过上限 ${policy.maxTtl}。`,
-          `请将时长控制在 ${policy.maxTtl} 以内。`,
-        );
-      }
+    const sec = parseDurationSeconds(durationArg);
+    if (!sec) {
+      throw new PolicyError(`无法解析时长 "${durationArg}"`, "示例格式：30m、2h、4h。", {
+        code: "USAGE",
+        exitCode: EXIT_CODE.USAGE,
+      });
+    }
+    if (sec > maxTtlSeconds) {
+      throw new PolicyError(
+        `安全护栏已拦截：guard ttl ${durationArg} 超过上限 ${policy.maxTtl}。`,
+        `请将时长控制在 ${policy.maxTtl} 以内。`,
+      );
     }
   }
 
+  // 7. GPU count, disk expansion, GPU allowlist, and minimum balance floor.
   if (commandKey === "create" || commandKey === "run" || commandKey === "deploy") {
-    const numFlag = getFlag(flags, "--num");
-    if (numFlag) {
-      const n = Number(numFlag.value);
+    if (subParsed.has("--num")) {
+      const n = Number(subParsed.get("--num"));
       if (!Number.isInteger(n) || n < 1 || n > policy.maxGpus) {
         throw new PolicyError(
-          `安全护栏已拦截：--num ${numFlag.value} 超出允许范围（1–${policy.maxGpus}）。`,
+          `安全护栏已拦截：--num ${subParsed.get("--num")} 超出允许范围（1–${policy.maxGpus}）。`,
           `当前策略单实例最多允许 ${policy.maxGpus} 张 GPU；如需多卡请由人工修改 ~/.config/autodl-safe/policy.json。`,
         );
       }
     }
 
-    const diskFlag = getFlag(flags, "--disk");
-    if (diskFlag) {
-      const gb = Number(diskFlag.value);
+    if (subParsed.has("--disk")) {
+      const gb = Number(subParsed.get("--disk"));
       if (!Number.isInteger(gb) || gb < 0 || gb > policy.maxDiskGb) {
         throw new PolicyError(
-          `安全护栏已拦截：--disk ${diskFlag.value} 超出允许范围（0–${policy.maxDiskGb} GB）。`,
+          `安全护栏已拦截：--disk ${subParsed.get("--disk")} 超出允许范围（0–${policy.maxDiskGb} GB）。`,
           `当前策略系统盘扩容上限为 ${policy.maxDiskGb} GB。`,
         );
       }
     }
 
-    const gpuFlag = getFlag(flags, "--gpu");
-    if (gpuFlag && Array.isArray(policy.allowedGpus) && policy.allowedGpus.length > 0) {
-      const requested = String(gpuFlag.value).trim().toLowerCase();
+    if (subParsed.has("--gpu") && Array.isArray(policy.allowedGpus) && policy.allowedGpus.length > 0) {
+      const requested = String(subParsed.get("--gpu")).trim().toLowerCase();
       if (!policy.allowedGpus.includes(requested)) {
         throw new PolicyError(
-          `安全护栏已拦截：GPU 规格 "${gpuFlag.value}" 不在允许列表 [${policy.allowedGpus.join(", ")}] 中。`,
+          `安全护栏已拦截：GPU 规格 "${subParsed.get("--gpu")}" 不在允许列表 [${policy.allowedGpus.join(", ")}] 中。`,
           "请改用允许的 GPU 规格，或由人工更新 ~/.config/autodl-safe/policy.json。",
         );
       }
     }
 
-    const minBalFlag = getFlag(flags, "--min-balance");
-    if (!minBalFlag) {
-      injected.push("--min-balance", String(policy.minBalanceYuan));
+    if (!subParsed.has("--min-balance")) {
+      injected.push(`--min-balance=${policy.minBalanceYuan}`);
     } else {
-      const yuan = Number(minBalFlag.value);
+      const yuan = Number(subParsed.get("--min-balance"));
       if (!Number.isFinite(yuan) || yuan < policy.minBalanceYuan) {
         throw new PolicyError(
-          `安全护栏已拦截：--min-balance ${minBalFlag.value} 低于安全下限 ¥${policy.minBalanceYuan}。`,
+          `安全护栏已拦截：--min-balance ${subParsed.get("--min-balance")} 低于安全下限 ¥${policy.minBalanceYuan}。`,
           `余额门槛不能低于 ¥${policy.minBalanceYuan}。`,
         );
       }
     }
   }
 
-  if (commandKey === "run" || commandKey === "deploy") {
-    const onFinish = getFlag(flags, "--on-finish");
-    if (onFinish && String(onFinish.value).trim().toLowerCase() === "release") {
+  // 8. `queue resolve` choice validation.
+  if (commandKey === "queue resolve") {
+    const choice = positionals[1];
+    if (choice !== "overwrite" && choice !== "skip" && choice !== "keep-both") {
       throw new PolicyError(
-        "安全护栏已拦截 `--on-finish release`：任务结束后不可自动永久释放实例。",
-        "请使用 `--on-finish poweroff`（默认，关机停止计费且保留数据）或 `--on-finish keep`。",
+        `参数 choice "${choice}" 无效（仅支持：overwrite / skip / keep-both）`,
+        undefined,
+        { code: "USAGE", exitCode: EXIT_CODE.USAGE },
       );
     }
   }
 
-  if (commandKey === "deploy") {
-    if (getFlag(flags, "--git-token")) {
-      throw new PolicyError(
-        "安全护栏已拦截 `--git-token`：禁止在命令行参数传递 Git 凭证（且失败时可能残留于远端 .git/config）。",
-        "部署私有仓库请由人工单独操作，或在本地同步代码后改用 `run --sync` / `push`。",
-      );
-    }
-  }
-
-  // 4. Local path safety checks on uploads and downloads.
+  // 9. Local path safety checks on uploads and downloads.
+  const pathCtx = { home, cwd, skillRoot };
   if (commandKey === "push") {
-    const localSource = positionals[1];
-    if (localSource) assertSafeLocalPath(localSource, { direction: "upload", home, cwd });
+    assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
   }
-  if (commandKey === "pull") {
-    const localDest = positionals[2] ?? "./autodl-output";
-    assertSafeLocalPath(localDest, { direction: "download", home, cwd });
-  }
-  if (commandKey === "run") {
-    for (const syncFlag of getAllFlags(flags, "--sync")) {
-      if (typeof syncFlag.value === "string") {
-        assertSafeLocalPath(syncFlag.value, { direction: "upload", home, cwd });
-      }
-    }
-    const pullFlags = getAllFlags(flags, "--pull");
-    const pullToFlags = getAllFlags(flags, "--pull-to");
-    for (const pullToFlag of pullToFlags) {
-      if (typeof pullToFlag.value === "string") {
-        assertSafeLocalPath(pullToFlag.value, { direction: "download", home, cwd });
-      }
-    }
-    if (pullFlags.length > 0 && pullToFlags.length === 0) {
-      assertSafeLocalPath("./autodl-output", { direction: "download", home, cwd });
-    }
+  if (commandKey === "run" && subParsed.has("--sync")) {
+    assertSafeLocalPath(subParsed.get("--sync"), { ...pathCtx, direction: "upload" });
   }
   if (commandKey === "queue add") {
-    const isDownload = Boolean(getFlag(flags, "--download"));
-    const source = positionals[1];
-    const dest = positionals[2];
+    const isDownload = subParsed.get("--download") === true;
     if (isDownload) {
-      if (dest) assertSafeLocalPath(dest, { direction: "download", home, cwd });
-    } else if (source) {
-      assertSafeLocalPath(source, { direction: "upload", home, cwd });
+      assertSafeLocalPath(positionals[2], { ...pathCtx, direction: "download" });
+    } else {
+      assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
     }
+  }
+
+  // 10. Canonical argument reconstruction (NEVER forward raw argv).
+  const forwardArgs = [];
+
+  // 10a. Validated global options.
+  if (globalParsed.get("--json") === true) forwardArgs.push("--json");
+  if (globalParsed.get("--verbose") === true) forwardArgs.push("--verbose");
+  if (globalParsed.get("--no-color") === true) forwardArgs.push("--no-color");
+  if (globalParsed.has("--lang")) forwardArgs.push(`--lang=${globalParsed.get("--lang")}`);
+
+  // 10b. Command & subcommand names.
+  forwardArgs.push(...cmdParts);
+
+  // 10c. Validated subcommand options (excluding wrapperOnly and aliases), canonicalized as `--opt=val`.
+  for (const [optName, optDef] of Object.entries(schema.options)) {
+    if (optDef.wrapperOnly || optDef.type === "blocked" || optDef.canonical) continue;
+    if (!subParsed.has(optName)) continue;
+    const val = subParsed.get(optName);
+    if (optDef.type === "boolean") {
+      if (val === true) forwardArgs.push(optName);
+    } else if (optDef.variadic) {
+      for (const item of val) {
+        forwardArgs.push(`${optName}=${item}`);
+      }
+    } else {
+      forwardArgs.push(`${optName}=${val}`);
+    }
+  }
+
+  // 10d. Injected policy defaults (`--ttl=...`, `--min-balance=...`).
+  forwardArgs.push(...injected);
+
+  // 10e. Wrapper-generated `--` separator before positionals so Commander never
+  // interprets positional tokens as flags.
+  if (positionals.length > 0) {
+    forwardArgs.push("--", ...positionals);
   }
 
   const requiresToken =
     !TOKEN_OPTIONAL_COMMANDS.has(commandKey) &&
-    !(commandKey === "images" && Boolean(getFlag(flags, "--base")));
-
-  // Strip wrapper-only flags and insert injected flags right before `--` (or at end of head).
-  const sanitizedHead =
-    stripIndices.size > 0 ? head.filter((_, idx) => !stripIndices.has(idx)) : head;
-  const forwardArgs = [...sanitizedHead, ...injected, ...tail];
+    !(commandKey === "images" && subParsed.get("--base") === true);
 
   return {
     commandKey,
     requiresToken,
     forwardArgs,
     injected,
-    wantsJson: parsed.wantsJson,
+    wantsJson,
   };
 }
 
+const ALLOWED_INHERITED_ENV_KEYS = [
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TMPDIR",
+  "TZ",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "COLORTERM",
+];
+
 /**
- * Build a sanitized environment for the upstream `autodl` child process.
- * Strips override variables that could weaken guardrails or leak host Git tokens.
+ * Build a strictly allowlisted environment for the upstream `autodl` child process.
+ *
+ * Security invariants:
+ * - Never inherits NODE_OPTIONS, XDG_CONFIG_HOME, AUTODL_NO_SWEEP, AUTODL_MIN_BALANCE,
+ *   HTTP_PROXY/HTTPS_PROXY, or host Git tokens (unless explicitly enabled in policy.json).
+ * - Always forces `AUTODL_BASE_URL` to `https://api.autodl.com`.
+ * - Always pins `HOME` and `AUTODL_CONFIG_DIR` to the real OS user's home directory.
  */
-export function buildChildEnv(baseEnv, { token, policy = DEFAULT_POLICY } = {}) {
-  const childEnv = { ...baseEnv };
+export function buildChildEnv(
+  baseEnv = process.env,
+  { token = null, policy = DEFAULT_POLICY, home = realUserHome() } = {},
+) {
+  const childEnv = {};
 
-  // Strip guardrail-bypass and exfiltration-risk env vars.
-  delete childEnv.AUTODL_BASE_URL;
-  delete childEnv.AUTODL_NO_SWEEP;
-  delete childEnv.AUTODL_MIN_BALANCE;
-
-  if (!policy.allowGitTokenForwarding) {
-    delete childEnv.GIT_TOKEN;
-    delete childEnv.GITHUB_TOKEN;
-    delete childEnv.GITEE_TOKEN;
+  for (const key of ALLOWED_INHERITED_ENV_KEYS) {
+    const val = baseEnv?.[key];
+    if (typeof val === "string") {
+      childEnv[key] = val;
+    }
   }
 
-  if (policy.allowCustomBaseUrl && policy.customBaseUrl) {
-    childEnv.AUTODL_BASE_URL = policy.customBaseUrl;
+  if (policy.allowGitTokenForwarding === true) {
+    for (const key of ["GIT_TOKEN", "GITHUB_TOKEN", "GITEE_TOKEN"]) {
+      const val = baseEnv?.[key];
+      if (typeof val === "string") {
+        childEnv[key] = val;
+      }
+    }
   }
+
+  // Always force real home, fixed upstream config dir, and fixed official API base URL.
+  childEnv.HOME = home;
+  childEnv.AUTODL_CONFIG_DIR = upstreamConfigDir(home);
+  childEnv.AUTODL_BASE_URL = OFFICIAL_BASE_URL;
 
   if (token) {
     childEnv.AUTODL_TOKEN = token;

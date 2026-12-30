@@ -1,22 +1,45 @@
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
-  chmodSync,
-  existsSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
-  statSync,
-  writeFileSync,
+  writeSync,
 } from "node:fs";
-import { homedir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { userInfo } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 export const KEYCHAIN_SERVICE = "autodl-safe-token";
+export const SECURITY_BIN = "/usr/bin/security";
+
+const OPEN_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+/**
+ * Resolve the real OS user's home directory from passwd/OS user info.
+ * Deliberately ignores HOME, XDG_CONFIG_HOME, and AUTODL_CONFIG_DIR so an untrusted
+ * shell environment cannot redirect policy.json or token lookups.
+ */
+export function realUserHome() {
+  const info = userInfo();
+  if (!info?.homedir) {
+    throw new Error("无法通过系统用户信息获取真实主目录（os.userInfo().homedir）");
+  }
+  return info.homedir;
+}
 
 export function safeConfigDir(home) {
-  if (home) return join(home, ".config", "autodl-safe");
-  const xdg = process.env.XDG_CONFIG_HOME?.trim();
-  return join(xdg || join(homedir(), ".config"), "autodl-safe");
+  return join(home ?? realUserHome(), ".config", "autodl-safe");
+}
+
+export function upstreamConfigDir(home) {
+  return join(home ?? realUserHome(), ".config", "autodl-cli");
 }
 
 export function fallbackTokenPath(home) {
@@ -24,11 +47,7 @@ export function fallbackTokenPath(home) {
 }
 
 export function upstreamConfigPath(home) {
-  if (home) return join(home, ".config", "autodl-cli", "config.json");
-  const override = process.env.AUTODL_CONFIG_DIR?.trim();
-  if (override) return join(override, "config.json");
-  const xdg = process.env.XDG_CONFIG_HOME?.trim();
-  return join(xdg || join(homedir(), ".config"), "autodl-cli", "config.json");
+  return join(upstreamConfigDir(home), "config.json");
 }
 
 export function redactToken(token) {
@@ -46,15 +65,83 @@ function keychainAccount() {
   return "default";
 }
 
-function isMacOS() {
-  return process.platform === "darwin";
+function isMacOS(platform = process.platform) {
+  return platform === "darwin";
 }
 
-export function readKeychainToken() {
-  if (!isMacOS()) return null;
+/**
+ * Verify that no existing path component between `baseDir` and `targetPath`
+ * (inclusive) is a symbolic link, and that existing intermediate components are directories.
+ */
+export function assertNoSymlinksUnderBase(targetPath, baseDir, { expectTargetFile = true } = {}) {
+  const baseResolved = resolve(baseDir);
+  const targetResolved = resolve(targetPath);
+  const rel = relative(baseResolved, targetResolved);
+  if (!rel || rel.startsWith("..") || rel === ".") {
+    return;
+  }
+  const parts = rel.split(sep).filter(Boolean);
+  let cursor = baseResolved;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = join(cursor, parts[i]);
+    const isLast = i === parts.length - 1;
+    let st;
+    try {
+      st = lstatSync(cursor);
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`拒绝访问符号链接路径：${cursor}`);
+    }
+    if (!isLast && !st.isDirectory()) {
+      throw new Error(`路径组件不是目录：${cursor}`);
+    }
+    if (isLast && expectTargetFile && !st.isFile()) {
+      throw new Error(`目标路径不是普通文件：${cursor}`);
+    }
+    if (isLast && !expectTargetFile && !st.isDirectory()) {
+      throw new Error(`目标路径不是目录：${cursor}`);
+    }
+  }
+}
+
+function readStrictPrivateFile(file, baseHome, label) {
+  assertNoSymlinksUnderBase(file, baseHome, { expectTargetFile: true });
+
+  let fd;
   try {
-    const out = execFileSync(
-      "security",
+    fd = openSync(file, fsConstants.O_RDONLY | OPEN_NOFOLLOW);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    if (err?.code === "ELOOP") {
+      throw new Error(`拒绝读取符号链接 ${label}：${file}`);
+    }
+    throw err;
+  }
+
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`拒绝读取非普通文件 ${label}：${file}`);
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      throw new Error(
+        `拒绝读取权限过宽的 ${label} ${file}（当前权限 ${(st.mode & 0o777).toString(8)}，要求 600）。请运行：chmod 600 ${file}`,
+      );
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readKeychainToken({ execFileSyncImpl = execFileSync, platform = process.platform } = {}) {
+  if (!isMacOS(platform)) return null;
+  try {
+    const out = execFileSyncImpl(
+      SECURITY_BIN,
       ["find-generic-password", "-a", keychainAccount(), "-s", KEYCHAIN_SERVICE, "-w"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
@@ -64,29 +151,38 @@ export function readKeychainToken() {
   }
 }
 
-export function writeKeychainToken(token) {
-  if (!isMacOS()) {
+export function writeKeychainToken(
+  token,
+  { execFileSyncImpl = execFileSync, platform = process.platform } = {},
+) {
+  if (!isMacOS(platform)) {
     throw new Error("macOS Keychain 仅在 macOS 上可用");
   }
   const clean = token.trim();
   if (!clean) throw new Error("Token 不能为空");
-  // Pass via stdin (`security -i`) + hex (`-X`) so the token never appears in `ps` argv
+  // Pass via stdin (`/usr/bin/security -i`) + hex (`-X`) so the token never appears in `ps` argv
   // and cannot trigger shell/argument quoting bugs.
   const hex = Buffer.from(clean, "utf8").toString("hex");
   const account = keychainAccount();
   const cmd = `add-generic-password -U -a ${account} -s ${KEYCHAIN_SERVICE} -X ${hex}\n`;
-  execFileSync("security", ["-i"], {
+  execFileSyncImpl(SECURITY_BIN, ["-i"], {
     input: cmd,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
   });
+
+  // Read back and verify the stored secret matches verbatim.
+  const verified = readKeychainToken({ execFileSyncImpl, platform });
+  if (verified !== clean) {
+    throw new Error("Keychain 写入后回读校验失败：保存的 Token 与输入不一致，请检查 macOS Keychain 权限。");
+  }
 }
 
-export function deleteKeychainToken() {
-  if (!isMacOS()) return false;
+export function deleteKeychainToken({ execFileSyncImpl = execFileSync, platform = process.platform } = {}) {
+  if (!isMacOS(platform)) return false;
   try {
-    execFileSync(
-      "security",
+    execFileSyncImpl(
+      SECURITY_BIN,
       ["delete-generic-password", "-a", keychainAccount(), "-s", KEYCHAIN_SERVICE],
       { stdio: ["ignore", "ignore", "ignore"] },
     );
@@ -96,43 +192,93 @@ export function deleteKeychainToken() {
   }
 }
 
-export function readFileToken(home = homedir()) {
+export function checkFileTokenShadowed({
+  platform = process.platform,
+  keychainReader = readKeychainToken,
+} = {}) {
+  if (!isMacOS(platform)) return false;
+  return Boolean(keychainReader());
+}
+
+export function readFileToken(home = realUserHome()) {
   const file = fallbackTokenPath(home);
-  if (!existsSync(file)) return null;
-  const st = statSync(file);
-  if (!st.isFile()) return null;
-  // Refuse to read a token file readable by group or others on POSIX.
-  if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-    throw new Error(
-      `拒绝读取权限过宽的 Token 文件 ${file}（当前权限 ${(st.mode & 0o777).toString(8)}，要求 600）。请运行：chmod 600 ${file}`,
-    );
-  }
-  const token = readFileSync(file, "utf8").trim();
+  const content = readStrictPrivateFile(file, home, "Token 文件");
+  if (content === null) return null;
+  const token = content.trim();
   return token || null;
 }
 
-export function writeFileToken(token, home = homedir()) {
+export function writeFileToken(token, home = realUserHome()) {
   const clean = token.trim();
   if (!clean) throw new Error("Token 不能为空");
   const file = fallbackTokenPath(home);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, `${clean}\n`, { mode: 0o600 });
-  chmodSync(file, 0o600);
+  const dir = dirname(file);
+
+  assertNoSymlinksUnderBase(dir, home, { expectTargetFile: false });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNoSymlinksUnderBase(file, home, { expectTargetFile: true });
+
+  // Atomic 0600 temp file creation + fsync + rename eliminates any chmod race window.
+  const tmpFile = join(dir, `.token.tmp.${process.pid}.${randomBytes(8).toString("hex")}`);
+  let fd;
+  try {
+    fd = openSync(
+      tmpFile,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | OPEN_NOFOLLOW,
+      0o600,
+    );
+    writeSync(fd, `${clean}\n`, 0, "utf8");
+    fsyncSync(fd);
+    if (process.platform !== "win32") {
+      const st = fstatSync(fd);
+      if ((st.mode & 0o077) !== 0) {
+        throw new Error(`临时 Token 文件权限异常：${(st.mode & 0o777).toString(8)}`);
+      }
+    }
+    closeSync(fd);
+    fd = undefined;
+
+    // Re-check target is not a symlink immediately before replacing it.
+    assertNoSymlinksUnderBase(file, home, { expectTargetFile: true });
+    renameSync(tmpFile, file);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    try {
+      rmSync(tmpFile, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
+  }
+
   return file;
 }
 
-export function deleteFileToken(home = homedir()) {
+export function deleteFileToken(home = realUserHome()) {
   const file = fallbackTokenPath(home);
-  if (!existsSync(file)) return false;
+  assertNoSymlinksUnderBase(dirname(file), home, { expectTargetFile: false });
+  try {
+    lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
   rmSync(file, { force: true });
   return true;
 }
 
-function readUpstreamConfigToken(home = homedir()) {
+export function readUpstreamConfigToken(home = realUserHome()) {
   const file = upstreamConfigPath(home);
-  if (!existsSync(file)) return null;
+  const content = readStrictPrivateFile(file, home, "上游配置文件");
+  if (content === null) return null;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    const parsed = JSON.parse(content);
     return typeof parsed?.token === "string" && parsed.token.trim() ? parsed.token.trim() : null;
   } catch {
     return null;
@@ -141,18 +287,19 @@ function readUpstreamConfigToken(home = homedir()) {
 
 /**
  * Resolve the AutoDL developer token without ever exposing it to command-line arguments.
- * Precedence: AUTODL_TOKEN env > macOS Keychain > ~/.config/autodl-safe/token (0600) > ~/.config/autodl-cli/config.json.
+ * Precedence: AUTODL_TOKEN env > macOS Keychain > ~/.config/autodl-safe/token (0600) > ~/.config/autodl-cli/config.json (0600).
  */
 export function resolveStoredToken({
   env = process.env,
-  home = homedir(),
+  home = realUserHome(),
   useKeychain = isMacOS(),
+  keychainReader = readKeychainToken,
 } = {}) {
   const fromEnv = env.AUTODL_TOKEN?.trim();
   if (fromEnv) return { token: fromEnv, source: "env" };
 
   if (useKeychain) {
-    const fromKeychain = readKeychainToken();
+    const fromKeychain = keychainReader();
     if (fromKeychain) return { token: fromKeychain, source: "keychain" };
   }
 
@@ -169,11 +316,15 @@ export function resolveStoredToken({
 
 /** Read a hidden secret line from TTY without echoing characters. */
 export function promptHidden(promptText) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolvePrompt, reject) => {
     const stdin = process.stdin;
     const stderr = process.stderr;
     if (!stdin.isTTY) {
-      reject(new Error("非交互终端下请使用 --stdin 通过管道传入 Token，例如：pbpaste | node scripts/autodl-safe.mjs auth set --stdin"));
+      reject(
+        new Error(
+          "非交互终端下请使用 --stdin 通过管道传入 Token，例如：pbpaste | node scripts/autodl-safe.mjs auth set --stdin",
+        ),
+      );
       return;
     }
     stderr.write(promptText);
@@ -206,7 +357,7 @@ export function promptHidden(promptText) {
         if (ch === "\r" || ch === "\n") {
           cleanup();
           stderr.write("\n");
-          resolve(value.trim());
+          resolvePrompt(value.trim());
           return;
         }
         if (code === 127 || code === 8) {
@@ -224,11 +375,11 @@ export function promptHidden(promptText) {
 }
 
 export function readStdinTrimmed() {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolveStdin, reject) => {
     const chunks = [];
     process.stdin.on("data", (chunk) => chunks.push(chunk));
     process.stdin.on("error", reject);
-    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
+    process.stdin.on("end", () => resolveStdin(Buffer.concat(chunks).toString("utf8").trim()));
     process.stdin.resume();
   });
 }

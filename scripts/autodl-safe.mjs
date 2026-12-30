@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  checkFileTokenShadowed,
   deleteFileToken,
   deleteKeychainToken,
   fallbackTokenPath,
@@ -14,15 +15,23 @@ import {
   writeFileToken,
   writeKeychainToken,
 } from "./lib/auth.mjs";
-import { locateUpstreamCli, SKILL_ROOT } from "./lib/locate.mjs";
+import {
+  EXPECTED_UPSTREAM_PACKAGE,
+  EXPECTED_UPSTREAM_VERSION,
+  locateUpstreamCli,
+  SKILL_ROOT,
+} from "./lib/locate.mjs";
 import {
   buildChildEnv,
+  DEFAULT_POLICY,
   EXIT_CODE,
   evaluatePolicy,
   loadPolicy,
+  OFFICIAL_BASE_URL,
   PolicyError,
   policyFilePath,
 } from "./lib/policy.mjs";
+import { spawnForwardedChild } from "./lib/runner.mjs";
 
 const PKG = JSON.parse(readFileSync(join(SKILL_ROOT, "package.json"), "utf8"));
 
@@ -64,7 +73,7 @@ function printHelp() {
       "  node scripts/autodl-safe.mjs <command> [options]",
       "",
       "本地管理命令（由人工在终端运行）：",
-      "  doctor [--json]                  检查 Node、上游 CLI、Token 状态与安全策略",
+      "  doctor [--json]                  检查 Node、锁定上游 CLI (0.3.1)、Token 状态与安全策略",
       "  policy [--json]                  查看当前生效的安全护栏上限",
       "  auth set [--stdin] [--file]      安全保存 AutoDL Token（macOS 默认存 Keychain）",
       "  auth status [--json]             查看 Token 配置状态（不输出明文）",
@@ -72,16 +81,18 @@ function printHelp() {
       "",
       "允许转发给 AutoDL-cli 的命令（推荐加 --json）：",
       "  只读：account / whoami / ls / info / stock / gpus / regions / images / guard list / guard sweep / files ls / queue ls",
-      "  计算：create / start / stop / exec / push / pull / run / deploy / guard ttl / guard idle / image save",
-      "  释放：rm / release（有条件放行：须先 stop 关机，且显式传 --confirm-downloaded --confirm-no-reuse --yes，禁用 --force）",
+      "  计费：create / start / run / deploy（均须显式附加 --confirm-billing，并自动补全/限制 TTL 与余额门槛）",
+      "  计算：stop / exec / push / guard ttl / guard idle / image save",
+      "  释放：rm / release（有条件放行：须先 stop 确认 shutdown，且显式传 --confirm-downloaded --confirm-no-reuse --yes，禁用 --force）",
       "  文件：files mkdir / files mv / queue add / queue resume / queue cancel / queue resolve",
       "",
       "安全护栏（代码层强制执行）：",
-      "  • 禁用危险/交互命令：files rm / guard cancel / ssh / tui / mcp / login / logout",
-      "  • 禁用危险参数：--token / --base-url / --no-sweep / --show-password / --git-token / --on-finish release / rm --force",
-      "  • 禁用无 TTL 开机：exec / push / pull / files 的 --start",
-      "  • 自动补全并限制 TTL（默认 2h，上限 4h）、GPU 数量（≤1）、系统盘扩容（≤100GB）、余额下限（≥¥5）",
-      "  • 隔离本机 GITHUB_TOKEN / GIT_TOKEN / GITEE_TOKEN，并拦截敏感目录上传/覆盖",
+      "  • 禁用危险/交互/不安全命令：pull / files rm / guard cancel / ssh / tui / mcp / login / logout",
+      "  • 禁用危险参数：--token / --base-url / --no-sweep / --show-password / --git-token / --on-finish release / rm --force / run --pull",
+      "  • 禁用无 TTL 开机：exec / push / files 的 --start",
+      `  • API 地址固定为 ${OFFICIAL_BASE_URL}；子进程采用环境变量白名单，隔离宿主 Git Token 与 NODE_OPTIONS`,
+      "  • 严格按上游 Schema 重建规范参数（--opt=val + --），防解析差异绕过",
+      "  • 下载目录限定于当前项目工作目录内，禁止覆盖敏感路径或本 Skill 目录",
       "",
     ].join("\n"),
   );
@@ -92,6 +103,7 @@ function getUpstreamVersion(target) {
     const res = spawnSync(target.command, [...target.prefixArgs, "--version"], {
       encoding: "utf8",
       timeout: 5000,
+      env: buildChildEnv(process.env, { policy: DEFAULT_POLICY }),
     });
     if (res.status === 0) return res.stdout.trim();
   } catch {
@@ -100,29 +112,75 @@ function getUpstreamVersion(target) {
   return null;
 }
 
-async function handleDoctor(wantsJson) {
+function parseSimpleLocalFlags(args, allowedFlags, commandLabel) {
+  const seen = new Set();
+  for (const token of args) {
+    if (!allowedFlags.has(token)) {
+      throw new PolicyError(
+        `命令 \`${commandLabel}\` 不支持参数 "${token}"`,
+        `允许参数：${allowedFlags.size > 0 ? [...allowedFlags].join(" / ") : "无"}`,
+        { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+      );
+    }
+    if (seen.has(token)) {
+      throw new PolicyError(`命令 \`${commandLabel}\` 包含重复参数 "${token}"`, undefined, {
+        code: "USAGE",
+        exitCode: EXIT_CODE.USAGE,
+      });
+    }
+    seen.add(token);
+  }
+  return seen;
+}
+
+async function handleDoctor(args) {
+  const flags = parseSimpleLocalFlags(args, new Set(["--json"]), "doctor");
+  const wantsJson = flags.has("--json");
+
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   const nodeOk = nodeMajor >= 22;
   const upstream = locateUpstreamCli();
   const upstreamVersion = upstream.found ? getUpstreamVersion(upstream) : null;
-  const policy = loadPolicy();
+  const upstreamVersionOk = upstream.found && upstreamVersion === EXPECTED_UPSTREAM_VERSION;
+
+  let policy = null;
+  let policyError = null;
+  try {
+    policy = loadPolicy();
+  } catch (err) {
+    policyError = err instanceof Error ? err.message : String(err);
+  }
 
   let tokenInfo = null;
   let tokenError = null;
   try {
     tokenInfo = resolveStoredToken();
   } catch (err) {
-    tokenError = err.message;
+    tokenError = err instanceof Error ? err.message : String(err);
   }
 
-  const ready = nodeOk && upstream.found && Boolean(tokenInfo) && !tokenError;
+  const ready =
+    nodeOk && upstreamVersionOk && Boolean(policy) && !policyError && Boolean(tokenInfo) && !tokenError;
+
   const report = {
     ready,
     wrapperVersion: PKG.version,
+    officialBaseUrl: OFFICIAL_BASE_URL,
     node: { version: process.versions.node, ok: nodeOk, required: ">=22" },
     upstream: upstream.found
-      ? { ok: true, source: upstream.source, path: upstream.path, version: upstreamVersion }
-      : { ok: false, error: upstream.error },
+      ? {
+          ok: upstreamVersionOk,
+          source: upstream.source,
+          path: upstream.path,
+          version: upstreamVersion,
+          expectedVersion: EXPECTED_UPSTREAM_VERSION,
+          ...(upstreamVersionOk
+            ? {}
+            : {
+                error: `运行版本 (${upstreamVersion ?? "unknown"}) 与锁定版本 (${EXPECTED_UPSTREAM_VERSION}) 不一致`,
+              }),
+        }
+      : { ok: false, error: upstream.error, expectedVersion: EXPECTED_UPSTREAM_VERSION },
     auth: tokenError
       ? { configured: false, error: tokenError }
       : tokenInfo
@@ -135,7 +193,8 @@ async function handleDoctor(wantsJson) {
             configured: false,
             hint: "由人工在终端运行 `node scripts/autodl-safe.mjs auth set` 保存 AutoDL 开发者 Token",
           },
-    policy,
+    policy: policyError ? null : policy,
+    ...(policyError ? { policyError } : {}),
     policyFile: policyFilePath(),
   };
 
@@ -144,9 +203,9 @@ async function handleDoctor(wantsJson) {
     process.stdout.write(`  Node.js:  ${process.versions.node} ${nodeOk ? "✔" : "✖ (需 >=22)"}\n`);
     process.stdout.write(
       `  上游 CLI: ${
-        upstream.found
-          ? `✔ ${upstreamVersion ?? "unknown"} (${upstream.source})`
-          : `✖ ${upstream.error}`
+        upstreamVersionOk
+          ? `✔ ${EXPECTED_UPSTREAM_PACKAGE}@${upstreamVersion} (${upstream.source})`
+          : `✖ ${upstream.found ? report.upstream.error : upstream.error}`
       }\n`,
     );
     process.stdout.write(
@@ -159,16 +218,34 @@ async function handleDoctor(wantsJson) {
       }\n`,
     );
     process.stdout.write(
-      `  安全护栏: 默认 TTL ${policy.defaultTtl} · 上限 ${policy.maxTtl} · GPU ≤${policy.maxGpus} · 扩容 ≤${policy.maxDiskGb}GB · 余额 ≥¥${policy.minBalanceYuan}\n`,
+      `  安全护栏: ${
+        policyError
+          ? `✖ ${policyError}`
+          : `默认 TTL ${policy.defaultTtl} · 上限 ${policy.maxTtl} · GPU ≤${policy.maxGpus} · 扩容 ≤${policy.maxDiskGb}GB · 余额 ≥¥${policy.minBalanceYuan} · API ${OFFICIAL_BASE_URL}`
+      }\n`,
     );
   });
 
   process.exitCode = ready ? EXIT_CODE.OK : EXIT_CODE.GENERIC;
 }
 
-async function handleAuth(subArgs, wantsJson) {
-  const action = subArgs.find((a) => !a.startsWith("-"));
+async function handlePolicy(args) {
+  const flags = parseSimpleLocalFlags(args, new Set(["--json"]), "policy");
+  const wantsJson = flags.has("--json");
+  const policy = loadPolicy();
+  const payload = { policyFile: policyFilePath(), officialBaseUrl: OFFICIAL_BASE_URL, policy };
+  emitOutput(wantsJson, payload, () => {
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  });
+}
+
+async function handleAuth(rest) {
+  const action = rest[0];
+  const restFlags = rest.slice(1);
+
   if (action === "status") {
+    const flags = parseSimpleLocalFlags(restFlags, new Set(["--json"]), "auth status");
+    const wantsJson = flags.has("--json");
     const info = resolveStoredToken();
     const data = info
       ? {
@@ -179,7 +256,8 @@ async function handleAuth(subArgs, wantsJson) {
         }
       : {
           configured: false,
-          storageDefault: process.platform === "darwin" ? `keychain:${KEYCHAIN_SERVICE}` : fallbackTokenPath(),
+          storageDefault:
+            process.platform === "darwin" ? `keychain:${KEYCHAIN_SERVICE}` : fallbackTokenPath(),
         };
     emitOutput(wantsJson, data, () => {
       if (data.configured) {
@@ -194,14 +272,21 @@ async function handleAuth(subArgs, wantsJson) {
   }
 
   if (action === "set") {
-    if (subArgs.some((a) => a === "--token" || a.startsWith("--token="))) {
+    if (restFlags.some((a) => a === "--token" || a.startsWith("--token="))) {
       throw new PolicyError(
         "禁止通过 `--token` 参数传入 Token，避免进入 shell 历史与进程列表。",
         "请直接运行 `node scripts/autodl-safe.mjs auth set` 交互输入，或通过管道使用 `--stdin`。",
       );
     }
-    const useStdin = subArgs.includes("--stdin");
-    const forceFile = subArgs.includes("--file");
+    const flags = parseSimpleLocalFlags(
+      restFlags,
+      new Set(["--stdin", "--file", "--json"]),
+      "auth set",
+    );
+    const wantsJson = flags.has("--json");
+    const useStdin = flags.has("--stdin");
+    const forceFile = flags.has("--file");
+
     const token = useStdin
       ? await readStdinTrimmed()
       : await promptHidden("请粘贴 AutoDL 开发者 Token（输入不回显）：");
@@ -215,6 +300,9 @@ async function handleAuth(subArgs, wantsJson) {
 
     let storage;
     let location;
+    let shadowedByKeychain = false;
+    let warning;
+
     if (process.platform === "darwin" && !forceFile) {
       writeKeychainToken(token);
       storage = "keychain";
@@ -222,19 +310,35 @@ async function handleAuth(subArgs, wantsJson) {
     } else {
       location = writeFileToken(token);
       storage = "file";
+      if (forceFile && checkFileTokenShadowed()) {
+        shadowedByKeychain = true;
+        warning =
+          "警告：检测到 macOS Keychain 中已存在 Token；运行时 Keychain 优先级高于文件，本次写入的文件 Token 不会生效。请先运行 `auth clear` 清除 Keychain，或去掉 `--file` 直接更新 Keychain。";
+      }
     }
 
     emitOutput(
       wantsJson,
-      { saved: true, storage, location, maskedToken: redactToken(token) },
+      {
+        saved: true,
+        storage,
+        location,
+        maskedToken: redactToken(token),
+        ...(shadowedByKeychain ? { shadowedByKeychain: true, warning } : {}),
+      },
       () => {
         process.stdout.write(`✔ Token 已安全保存到 ${location}（${redactToken(token)}）\n`);
+        if (warning) {
+          process.stderr.write(`⚠ ${warning}\n`);
+        }
       },
     );
     return;
   }
 
   if (action === "clear") {
+    const flags = parseSimpleLocalFlags(restFlags, new Set(["--json"]), "auth clear");
+    const wantsJson = flags.has("--json");
     const clearedKeychain = deleteKeychainToken();
     const clearedFile = deleteFileToken();
     emitOutput(
@@ -258,42 +362,49 @@ async function handleAuth(subArgs, wantsJson) {
   );
 }
 
+function detectJsonForErrors(argv) {
+  const sepIndex = argv.indexOf("--");
+  const head = sepIndex >= 0 ? argv.slice(0, sepIndex) : argv;
+  return head.includes("--json");
+}
+
 async function main() {
   const argv = process.argv.slice(2);
-  const sepIndex = argv.indexOf("--");
-  const headArgs = sepIndex >= 0 ? argv.slice(0, sepIndex) : argv;
-  const wantsJson = headArgs.includes("--json");
-  const firstPositionalIndex = headArgs.findIndex((a) => !a.startsWith("-"));
-  const firstCmd = firstPositionalIndex >= 0 ? headArgs[firstPositionalIndex] : null;
+  const wantsJsonOnError = detectJsonForErrors(argv);
 
+  // Strict top-level help/version dispatch — never match mixed flags like `--token x --help`.
   if (
     argv.length === 0 ||
-    firstCmd === "help" ||
-    (!firstCmd && (headArgs.includes("-h") || headArgs.includes("--help")))
+    (argv.length === 1 && (argv[0] === "help" || argv[0] === "-h" || argv[0] === "--help"))
   ) {
     printHelp();
     return;
   }
-  if (!firstCmd && (headArgs.includes("-v") || headArgs.includes("--version"))) {
+  if (argv.length === 1 && (argv[0] === "-v" || argv[0] === "--version")) {
     process.stdout.write(`${PKG.version}\n`);
     return;
   }
 
   try {
-    if (firstCmd === "doctor") {
-      await handleDoctor(wantsJson);
+    // Support `--json doctor` / `doctor --json` cleanly while keeping local dispatch strict.
+    const firstNonJson = argv.find((a) => a !== "--json");
+    const firstNonJsonIdx = argv.indexOf(firstNonJson);
+
+    if (firstNonJson === "doctor" && (firstNonJsonIdx === 0 || (firstNonJsonIdx === 1 && argv[0] === "--json"))) {
+      const rest = argv.filter((_, idx) => idx !== firstNonJsonIdx);
+      await handleDoctor(rest);
       return;
     }
-    if (firstCmd === "policy") {
-      const policy = loadPolicy();
-      emitOutput(wantsJson, { policyFile: policyFilePath(), policy }, () => {
-        process.stdout.write(`${JSON.stringify({ policyFile: policyFilePath(), policy }, null, 2)}\n`);
-      });
+    if (firstNonJson === "policy" && (firstNonJsonIdx === 0 || (firstNonJsonIdx === 1 && argv[0] === "--json"))) {
+      const rest = argv.filter((_, idx) => idx !== firstNonJsonIdx);
+      await handlePolicy(rest);
       return;
     }
-    if (firstCmd === "auth") {
-      const rest = argv.filter((_, idx) => idx !== firstPositionalIndex);
-      await handleAuth(rest, wantsJson);
+    if (firstNonJson === "auth" && (firstNonJsonIdx === 0 || (firstNonJsonIdx === 1 && argv[0] === "--json"))) {
+      // Preserve action order for `auth <subcommand> [flags]` and move leading `--json` into flags.
+      const rest =
+        firstNonJsonIdx === 1 ? [...argv.slice(2), "--json"] : argv.slice(1);
+      await handleAuth(rest);
       return;
     }
 
@@ -302,7 +413,7 @@ async function main() {
 
     const upstream = locateUpstreamCli();
     if (!upstream.found) {
-      throw new PolicyError(upstream.error, `在 ${SKILL_ROOT} 运行 \`npm install\` 后重试。`, {
+      throw new PolicyError(upstream.error, `在 ${SKILL_ROOT} 运行 \`npm ci\` 后重试。`, {
         code: "GENERIC",
         exitCode: EXIT_CODE.GENERIC,
       });
@@ -322,34 +433,15 @@ async function main() {
     }
 
     const childEnv = buildChildEnv(process.env, { token, policy });
-    const exitCode = await new Promise((resolveExit, reject) => {
-      const child = spawn(upstream.command, [...upstream.prefixArgs, ...decision.forwardArgs], {
-        stdio: "inherit",
-        env: childEnv,
-      });
-
-      const forwardSignal = (sig) => {
-        if (!child.killed) child.kill(sig);
-      };
-      process.on("SIGINT", forwardSignal);
-      process.on("SIGTERM", forwardSignal);
-
-      child.on("error", (err) => {
-        process.off("SIGINT", forwardSignal);
-        process.off("SIGTERM", forwardSignal);
-        reject(err);
-      });
-      child.on("close", (code, signal) => {
-        process.off("SIGINT", forwardSignal);
-        process.off("SIGTERM", forwardSignal);
-        if (signal) resolveExit(128);
-        else resolveExit(code ?? 1);
-      });
-    });
+    const exitCode = await spawnForwardedChild(
+      upstream.command,
+      [...upstream.prefixArgs, ...decision.forwardArgs],
+      { env: childEnv, stdio: "inherit" },
+    );
 
     process.exitCode = exitCode;
   } catch (err) {
-    emitFailure(wantsJson, err);
+    emitFailure(wantsJsonOnError, err);
   }
 }
 
