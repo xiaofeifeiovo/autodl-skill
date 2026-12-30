@@ -970,7 +970,6 @@ const CREDENTIAL_NESTED_DOT_DIRS = new Set([
 
 const PRIORITY_DOT_DIRS = [
   ".ssh",
-  ".config",
   ".aws",
   ".gnupg",
   ".kube",
@@ -985,6 +984,9 @@ const PRIORITY_DOT_DIRS = [
   ".git",
   ".1password",
   ".password-store",
+  // Scan `.config` last (and give every top-level dot-dir its own independent budget)
+  // so large subtrees inside `~/.config` can never starve `.aws`, `.kube`, or `.cache/huggingface`.
+  ".config",
 ];
 
 const PRIORITY_CONFIG_SUBDIRS = new Set([
@@ -1019,15 +1021,21 @@ const SKIP_NESTED_SUBDIRS = new Map([
       "discord",
       "Slack",
       "obsidian",
+      // Non-credential symlink registries inside `~/.config` that link to user projects/units.
+      "yarn",
+      "systemd",
     ]),
   ],
 ]);
 
+/** Subdirectory names inside `~/.config/<app>/` that are agent skill symlink registries, not credentials. */
+const SKIP_CONFIG_DEPTH2_SUBDIRS = new Set(["skills"]);
+
 /** Narrow credential subtrees inside otherwise non-credential dot-directories. */
 const NESTED_CREDENTIAL_SUBPATHS = new Map([[".cache", ["huggingface"]]]);
 
-/** Agent dot-directories where only top-level regular files are checked for hardlinks (never skills/ symlinks). */
-const AGENT_TOPLEVEL_FILE_HARDLINK_DIRS = new Set([
+/** Agent dot-directories where top-level credential files (both hardlinks and file symlinks) are protected. */
+const AGENT_TOPLEVEL_CREDENTIAL_DIRS = new Set([
   ".claude",
   ".codex",
   ".gemini",
@@ -1035,9 +1043,12 @@ const AGENT_TOPLEVEL_FILE_HARDLINK_DIRS = new Set([
   ".t3",
 ]);
 
+const AGENT_SKIP_TOPLEVEL_DIRS = new Set(["skills", "extensions", "plugins", "bin", "worktrees", "scratch"]);
+
 const NESTED_SCAN_MAX_DEPTH = 4;
 const NESTED_SCAN_PER_DIR_LIMIT = 500;
-const NESTED_SCAN_TOTAL_LIMIT = 4_000;
+const NESTED_SCAN_PER_TOP_DIR_LIMIT = 2_000;
+const NESTED_SCAN_PER_CONFIG_SUBDIR_LIMIT = 500;
 
 /**
  * Enumerate real `~/.*` entries in `homeCanonical` and resolve each one so that
@@ -1082,7 +1093,6 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
   });
 
   const visitedDirInos = new Set();
-  let scannedCount = 0;
 
   const markVisitedDir = (dirPath) => {
     const info = tryStatDevIno(dirPath);
@@ -1093,8 +1103,8 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
     return true;
   };
 
-  const scanNestedDotDir = (dirPath, topDotName, depth, skipSubs = null) => {
-    if (depth > NESTED_SCAN_MAX_DEPTH || scannedCount >= NESTED_SCAN_TOTAL_LIMIT) return;
+  const scanNestedDotDir = (dirPath, topDotName, depth, skipSubs, budget) => {
+    if (depth > NESTED_SCAN_MAX_DEPTH || budget.remaining <= 0) return;
     let dirCanonical;
     try {
       dirCanonical = resolveCanonicalPath(dirPath);
@@ -1121,13 +1131,24 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
 
     const limit = Math.min(children.length, NESTED_SCAN_PER_DIR_LIMIT);
     for (let i = 0; i < limit; i++) {
-      if (scannedCount >= NESTED_SCAN_TOTAL_LIMIT) break;
+      if (budget.remaining <= 0) break;
       const child = children[i];
       if (child.name === "." || child.name === "..") continue;
       if (depth === 1 && skipSubs?.has(child.name)) continue;
+      if (depth === 2 && topDotName === ".config" && SKIP_CONFIG_DEPTH2_SUBDIRS.has(child.name)) {
+        continue;
+      }
 
       const childPath = join(dirPath, child.name);
-      scannedCount++;
+      budget.remaining--;
+
+      // Give each depth-1 subdirectory inside `~/.config` its own capped sub-budget so
+      // a single noisy app dir (e.g. 4,500 files under `~/.config/noisy`) can never
+      // starve sibling credential dirs like `~/.config/gcloud` or `~/.config/gh`.
+      const childBudget =
+        depth === 1 && topDotName === ".config"
+          ? { remaining: NESTED_SCAN_PER_CONFIG_SUBDIR_LIMIT }
+          : budget;
 
       if (child.isSymbolicLink()) {
         // Protect stow / dotfile symlink targets inside credential/config dirs (and their ancestors).
@@ -1135,7 +1156,7 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
         if (depth < NESTED_SCAN_MAX_DEPTH && targetCanon) {
           const targetStat = tryStatDevIno(targetCanon);
           if (targetStat?.isDirectory) {
-            scanNestedDotDir(targetCanon, topDotName, depth + 1, null);
+            scanNestedDotDir(targetCanon, topDotName, depth + 1, null, childBudget);
           }
         }
         continue;
@@ -1143,7 +1164,7 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
 
       if (child.isDirectory()) {
         if (depth < NESTED_SCAN_MAX_DEPTH) {
-          scanNestedDotDir(childPath, topDotName, depth + 1, null);
+          scanNestedDotDir(childPath, topDotName, depth + 1, null, childBudget);
         }
         continue;
       }
@@ -1162,7 +1183,15 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
     }
   };
 
-  const scanTopLevelHardlinkedFiles = (dirPath, allowedSubs = null) => {
+  /**
+   * Inside agent dot-directories (`.claude`, `.gemini`, `.cursor`, etc.), protect both
+   * top-level hardlinked files AND top-level symlinked credential files (e.g.,
+   * `~/.claude/.credentials.json -> ~/dotfiles/claude-creds.json`,
+   * `~/.gemini/oauth_creds.json -> ~/dotfiles/gemini-oauth.json`,
+   * `~/.cursor/mcp.json -> ~/dotfiles/cursor-mcp.json`), without reverse-blocking
+   * directory symlinks under `skills/`, `plugins/`, or `extensions/`.
+   */
+  const scanTopLevelAgentCredentials = (dirPath, allowedSubs = null) => {
     let subEntries;
     try {
       subEntries = readdirSync(dirPath, { withFileTypes: true });
@@ -1171,14 +1200,22 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
     }
     for (const sub of subEntries) {
       if (allowedSubs?.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
-      if (!sub.isFile()) continue;
+      if (AGENT_SKIP_TOPLEVEL_DIRS.has(sub.name)) continue;
       const subPath = join(dirPath, sub.name);
-      try {
-        if (lstatSync(subPath).nlink > 1) {
+      if (sub.isFile()) {
+        try {
+          if (lstatSync(subPath).nlink > 1) {
+            addIfSpecific(subPath);
+          }
+        } catch {
+          // Ignore unreadable/vanished entries.
+        }
+      } else if (sub.isSymbolicLink()) {
+        // Protect symlinked credential files (and dangling file symlinks), but skip directory symlinks.
+        const st = tryStatDevIno(subPath);
+        if (!st || !st.isDirectory) {
           addIfSpecific(subPath);
         }
-      } catch {
-        // Ignore unreadable/vanished entries.
       }
     }
   };
@@ -1210,7 +1247,9 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       CREDENTIAL_NESTED_DOT_DIRS.has(entry.name) &&
       (entry.isDirectory() || (entry.isSymbolicLink() && tryStatDevIno(topCanon)?.isDirectory))
     ) {
-      scanNestedDotDir(topCanon, entry.name, 1, SKIP_NESTED_SUBDIRS.get(entry.name) ?? null);
+      // Each top-level credential dir gets its own independent scan budget.
+      const topBudget = { remaining: NESTED_SCAN_PER_TOP_DIR_LIMIT };
+      scanNestedDotDir(topCanon, entry.name, 1, SKIP_NESTED_SUBDIRS.get(entry.name) ?? null, topBudget);
       continue;
     }
 
@@ -1219,14 +1258,15 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       for (const subName of narrowSubpaths) {
         const subPath = join(topCanon, subName);
         if (tryStatDevIno(subPath)?.isDirectory) {
-          scanNestedDotDir(subPath, entry.name, 1, null);
+          const subBudget = { remaining: NESTED_SCAN_PER_TOP_DIR_LIMIT };
+          scanNestedDotDir(subPath, entry.name, 1, null, subBudget);
         }
       }
       continue;
     }
 
-    if (AGENT_TOPLEVEL_FILE_HARDLINK_DIRS.has(entry.name) && !entry.isSymbolicLink() && entry.isDirectory()) {
-      scanTopLevelHardlinkedFiles(topCanon, allowedSubs);
+    if (AGENT_TOPLEVEL_CREDENTIAL_DIRS.has(entry.name) && !entry.isSymbolicLink() && entry.isDirectory()) {
+      scanTopLevelAgentCredentials(topCanon, allowedSubs);
     }
   }
 

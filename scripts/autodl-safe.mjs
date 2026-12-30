@@ -481,8 +481,16 @@ async function main() {
       if (!retryResult.emitted) {
         await emitRetryResultAsync(decision.wantsJson, retryResult);
       }
-      if (retryResult.stderrBackpressured || (process.stderr.writableLength ?? 0) > 0) {
-        // Avoid hanging the Node event loop on an undrained stderr pipe after stdout flushed.
+      const hasPendingStdout = (process.stdout.writableLength ?? 0) > 0;
+      const hasPendingStderr =
+        Boolean(retryResult.stderrBackpressured) || (process.stderr.writableLength ?? 0) > 0;
+      // Never call `process.exit(0)` while stdout still has pending data (prevents dropping
+      // the UUID on a full shared `2>&1` pipe). On error/abort exit, once GPU cleanup has
+      // finished, exit cleanly even if either pipe remains undrained.
+      if (!retryResult.ok && (hasPendingStdout || hasPendingStderr)) {
+        process.exit(retryResult.exitCode);
+      }
+      if (retryResult.ok && !hasPendingStdout && hasPendingStderr) {
         process.exit(retryResult.exitCode);
       }
       process.exitCode = retryResult.exitCode;

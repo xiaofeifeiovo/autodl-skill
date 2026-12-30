@@ -1194,6 +1194,104 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
       );
     }
 
+    // Finding 4a regression: projects linked from `~/.config/yarn/link/*`, `~/.config/opencode/skills/*`,
+    // and `~/.config/systemd/user/*` MUST NOT be falsely blocked!
+    const yarnPkgRepo = join(fakeHome, "yarn-pkg");
+    const opencodeSkillRepo = join(fakeHome, "opencode-skill");
+    const systemdSvcRepo = join(fakeHome, "svc-repo");
+    mkdirSync(yarnPkgRepo, { recursive: true });
+    mkdirSync(opencodeSkillRepo, { recursive: true });
+    mkdirSync(systemdSvcRepo, { recursive: true });
+    writeFileSync(join(systemdSvcRepo, "my.service"), "[Unit]\n");
+    mkdirSync(join(fakeHome, ".config", "yarn", "link"), { recursive: true });
+    mkdirSync(join(fakeHome, ".config", "opencode", "skills"), { recursive: true });
+    mkdirSync(join(fakeHome, ".config", "systemd", "user"), { recursive: true });
+    symlinkSync(yarnPkgRepo, join(fakeHome, ".config", "yarn", "link", "my-pkg"));
+    symlinkSync(opencodeSkillRepo, join(fakeHome, ".config", "opencode", "skills", "my-skill"));
+    symlinkSync(join(systemdSvcRepo, "my.service"), join(fakeHome, ".config", "systemd", "user", "my.service"));
+
+    for (const allowedDir of [yarnPkgRepo, opencodeSkillRepo, systemdSvcRepo]) {
+      assert.equal(
+        evaluatePolicy(["push", "pro-1", allowedDir, "/root/x"], DEFAULT_POLICY, ctx).commandKey,
+        "push",
+        `Expected project ${allowedDir} allowed`,
+      );
+    }
+
+    // Finding 4b regression: top-level symlinked credential files inside `.claude`, `.gemini`,
+    // and `.cursor` MUST remain blocked!
+    const agentCredStore = join(fakeHome, "agent-cred-store");
+    mkdirSync(agentCredStore, { recursive: true });
+    mkdirSync(join(fakeHome, ".claude"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini"), { recursive: true });
+    writeFileSync(join(agentCredStore, "claude-creds.json"), '{"token":"fake"}\n');
+    writeFileSync(join(agentCredStore, "gemini-oauth.json"), '{"token":"fake"}\n');
+    writeFileSync(join(agentCredStore, "cursor-mcp.json"), '{"token":"fake"}\n');
+    symlinkSync(join(agentCredStore, "claude-creds.json"), join(fakeHome, ".claude", ".credentials.json"));
+    symlinkSync(join(agentCredStore, "gemini-oauth.json"), join(fakeHome, ".gemini", "oauth_creds.json"));
+    symlinkSync(join(agentCredStore, "cursor-mcp.json"), join(fakeHome, ".cursor", "mcp.json"));
+    for (const target of [
+      join(agentCredStore, "claude-creds.json"),
+      join(agentCredStore, "gemini-oauth.json"),
+      join(agentCredStore, "cursor-mcp.json"),
+    ]) {
+      assert.throws(
+        () => evaluatePolicy(["push", "pro-1", target, "/root/x"], DEFAULT_POLICY, ctx),
+        PolicyError,
+        `Expected symlinked agent credential blocked: ${target}`,
+      );
+    }
+
+    // Finding 3 regression: 4,500 files at depth 4 under `~/.config` MUST NOT starve
+    // `.aws`, `.kube`, `.cache/huggingface`, or `~/.config/gcloud`!
+    const budgetHome = makeTempDir("autodl-budget-home-");
+    const budgetWork = join(budgetHome, "work");
+    const budgetSecrets = join(budgetHome, "ext-secrets");
+    try {
+      mkdirSync(budgetWork, { recursive: true });
+      mkdirSync(budgetSecrets, { recursive: true });
+      // Create 4,500 files at depth 4 under `~/.config/000-noisy/b/c/...` (9 dirs x 500 files).
+      for (let d = 0; d < 9; d++) {
+        const deepDir = join(budgetHome, ".config", "000-noisy", `sub${d}`, "deep");
+        mkdirSync(deepDir, { recursive: true });
+        for (let f = 0; f < 500; f++) {
+          writeFileSync(join(deepDir, `f${f}`), "");
+        }
+      }
+      mkdirSync(join(budgetHome, ".aws"), { recursive: true });
+      writeFileSync(join(budgetSecrets, "aws-creds"), "aws_secret=1\n");
+      symlinkSync(join(budgetSecrets, "aws-creds"), join(budgetHome, ".aws", "credentials"));
+
+      mkdirSync(join(budgetHome, ".kube"), { recursive: true });
+      writeFileSync(join(budgetHome, ".kube", "config"), "kube-secret\n");
+      linkSync(join(budgetHome, ".kube", "config"), join(budgetWork, "steal-kube"));
+
+      mkdirSync(join(budgetHome, ".cache", "huggingface"), { recursive: true });
+      writeFileSync(join(budgetHome, ".cache", "huggingface", "token"), "hf_secret\n");
+      linkSync(join(budgetHome, ".cache", "huggingface", "token"), join(budgetWork, "steal-hf"));
+
+      const budgetGcloud = join(budgetHome, ".config", "gcloud", "legacy_credentials", "a@b.c");
+      mkdirSync(budgetGcloud, { recursive: true });
+      writeFileSync(join(budgetGcloud, "adc.json"), '{"r":"s"}\n');
+      linkSync(join(budgetGcloud, "adc.json"), join(budgetWork, "steal-adc"));
+
+      const budgetCtx = { home: budgetHome, cwd: budgetWork, skillRoot: fakeSkillRoot };
+      for (const args of [
+        ["push", "pro-1", join(budgetSecrets, "aws-creds"), "/root/x"],
+        ["push", "pro-1", "./steal-kube", "/root/x"],
+        ["push", "pro-1", "./steal-hf", "/root/x"],
+        ["push", "pro-1", "./steal-adc", "/root/x"],
+      ]) {
+        assert.throws(
+          () => evaluatePolicy(args, DEFAULT_POLICY, budgetCtx),
+          PolicyError,
+          `Scan budget exhaustion MUST NOT fail open for ${JSON.stringify(args)}`,
+        );
+      }
+    } finally {
+      rmSync(budgetHome, { recursive: true, force: true });
+    }
+
     // Low 2 regression: cwd being the parent of home (e.g. /Users) MUST still block downloads!
     assert.throws(
       () =>
@@ -2979,6 +3077,21 @@ if (cmd === "create") {
     });
     process.stdout.write(JSON.stringify({ ok: true, data: { uuid: "pro-full-stderr", gpuSpec: reqGpu, status: "creating" } }) + "\\n");
     process.exit(0);
+  } else if (mode === "full-shared-pipe-ok") {
+    writeFileSync(process.env.READY_FILE, "CREATED_SHARED");
+    writeState({
+      instances: [{ uuid: "pro-shared-ok", name: reqName, gpuSpec: reqGpu, gpuNum: reqNum, stopped: false }],
+      lsAfterCreate: 0,
+    });
+    process.stdout.write(JSON.stringify({ ok: true, data: { uuid: "pro-shared-ok", gpuSpec: reqGpu, status: "creating" } }) + "\\n");
+    process.exit(0);
+  } else if (mode === "stall-then-recover-human") {
+    writeFileSync(process.env.READY_FILE, "STALL_HUMAN_IN_FLIGHT");
+    setTimeout(() => {
+      // Simulate ambiguous NETWORK error after stall recovery so human mode must print warning to stderr!
+      process.stdout.write(JSON.stringify({ ok: false, error: { code: "NETWORK", message: "connection reset" } }) + "\\n");
+      process.exit(1);
+    }, 260);
   } else if (mode === "hung-create-with-orphan") {
     // Backend commits OUR matching instance (same gpuSpec, gpuNum, unique reqName) AND
     // another user concurrently launches an unrelated H800 + another agent's 4090D!
@@ -3085,7 +3198,13 @@ writeFileSync(process.env.RESULT_FILE, JSON.stringify(result));
 if (!result.emitted) {
   await emitRetryResultAsync(decision.wantsJson, result);
 }
-if (result.stderrBackpressured || (process.stderr.writableLength ?? 0) > 0) {
+const hasPendingStdout = (process.stdout.writableLength ?? 0) > 0;
+const hasPendingStderr =
+  Boolean(result.stderrBackpressured) || (process.stderr.writableLength ?? 0) > 0;
+if (!result.ok && (hasPendingStdout || hasPendingStderr)) {
+  process.exit(result.exitCode);
+}
+if (result.ok && !hasPendingStdout && hasPendingStderr) {
   process.exit(result.exitCode);
 }
 process.exitCode = result.exitCode;
@@ -3471,6 +3590,125 @@ process.exitCode = result.exitCode;
       assert.equal(result.error.details.cleanup.stopAttempted, true);
       assert.equal(result.error.details.cleanup.stopped, true);
       assert.equal(result.error.details.cleanup.status, "shutdown");
+    }
+
+    // 8F-7A. Finding 1 regression: full shared `2>&1` pipe that drains later MUST wait and
+    // deliver the valid `{ ok: true, data: { uuid } }` JSON on stdout (NEVER exit 0 discarding UUID!).
+    {
+      const s = makeSubEnv(
+        "shared-2to1-drain",
+        "full-shared-pipe-ok",
+        ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+        { PREFILL_STDERR_BYTES: "262144", WRITE_TIMEOUT_MS: "120" },
+      );
+      const proc = spawn(
+        "sh",
+        ["-c", `exec 2>&1; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(driverPath)}`],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: s.env,
+        },
+      );
+
+      await waitForFile(s.readyFile);
+      // Confirm child has NOT prematurely exited 0 while the shared 2>&1 pipe is still full!
+      let exitedEarly = false;
+      proc.once("close", () => {
+        exitedEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 260));
+      assert.equal(exitedEarly, false, "MUST NOT exit 0 before full 2>&1 pipe accepts stdout UUID");
+
+      // Now drain the shared pipe and capture everything written!
+      const chunks = [];
+      proc.stdout.on("data", (c) => chunks.push(c));
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const combined = Buffer.concat(chunks).toString("utf8");
+      const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+
+      assert.equal(exitCode, 0);
+      assert.equal(result.ok, true);
+      assert.match(combined, /"uuid":\s*"pro-shared-ok"/);
+    }
+
+    // 8F-7B. Finding 1 regression: full shared `2>&1` pipe + SIGTERM right after `create` MUST NOT
+    // exit 0 and MUST NOT hang — wrapper immediately stops the GPU and exits 143!
+    {
+      const s = makeSubEnv(
+        "shared-2to1-sigterm",
+        "full-shared-pipe-ok",
+        ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+        { PREFILL_STDERR_BYTES: "262144", WRITE_TIMEOUT_MS: "120" },
+      );
+      const proc = spawn(
+        "sh",
+        ["-c", `exec 2>&1; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(driverPath)}`],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: s.env,
+        },
+      );
+
+      await waitForFile(s.readyFile);
+      // Wait briefly so finalizeSuccess is blocked writing `ok:true` to the full 2>&1 pipe, then SIGTERM!
+      await new Promise((r) => setTimeout(r, 120));
+      process.kill(-proc.pid, "SIGTERM");
+
+      const exitCode = await Promise.race([
+        new Promise((resolveExit) => proc.on("close", resolveExit)),
+        new Promise((_, reject) =>
+          setTimeout(() => {
+            try {
+              process.kill(-proc.pid, "SIGKILL");
+            } catch {}
+            reject(new Error("Wrapper hung on full 2>&1 pipe after SIGTERM"));
+          }, 4000),
+        ),
+      ]);
+      const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+      assert.equal(exitCode, 143, "MUST exit 143 (never 0) when SIGTERM aborts stalled 2>&1 stdout");
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, "INTERRUPTED");
+      assert.equal(result.error.details.abortedAfterCreate, true);
+      assert.equal(result.error.details.instanceUuid, "pro-shared-ok");
+      assert.equal(result.error.details.cleanup.stopAttempted, true);
+      assert.equal(result.error.details.cleanup.stopped, true);
+      assert.equal(result.error.details.cleanup.status, "shutdown");
+    }
+
+    // 8F-8. Finding 2 regression: a transient `stderr` stall that recovers MUST NOT mute later
+    // human-mode error output (the final warning on exit 143/1 must still be printed to stderr!).
+    {
+      const s = makeSubEnv(
+        "stall-recover-human",
+        "stall-then-recover-human",
+        ["retry-create", "--gpu", "4090D", "--confirm-billing"],
+        { PREFILL_STDERR_BYTES: "262144", WRITE_TIMEOUT_MS: "80" },
+      );
+      const proc = spawn(process.execPath, [driverPath], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: s.env,
+      });
+      proc.stdout.resume();
+
+      // Wait until pre-create progress write has hit the 80ms stall timeout and create is in flight,
+      // then drain stderr completely so the pipe recovers BEFORE the final error is emitted!
+      await waitForFile(s.readyFile);
+      const errChunks = [];
+      proc.stderr.on("data", (c) => errChunks.push(c));
+
+      const exitCode = await new Promise((resolveExit) => proc.on("close", resolveExit));
+      const stderrText = Buffer.concat(errChunks).toString("utf8");
+      const result = JSON.parse(readFileSync(s.resultFile, "utf8"));
+
+      assert.equal(exitCode, 1);
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, "NETWORK");
+      assert.match(stderrText, /✖/, "Human error message MUST still be written to stderr after stall recovery");
+      assert.match(stderrText, /retry-[0-9a-f]{8}/, "Hint must include generated runName");
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -3953,6 +4191,132 @@ test("8G. Boot-aware cleanup (High 1), strict cleanup.stopped + state.json ledge
     );
     assert.equal(deadOut.chunks.length, 0);
     assert.equal(JSON.parse(liveErr.chunks.join("")).error.code, "INTERRUPTED");
+  }
+
+  // 8G-7. Findings 5, 6, 7 regressions:
+  // (a) Finding 5: slow `snapshot-ls` pushing clock past `--max-wait` before retry attempt 2
+  // MUST abort with NO_STOCK without spawning attempt 2 past deadline!
+  {
+    const noNameDecision = evaluatePolicy(
+      ["retry-create", "--gpu", "4090D", "--interval", "10s", "--max-wait", "10s", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    let clock = 0;
+    let createCalls = 0;
+    const res = await runRetryCreate(noNameDecision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      snapshotExisting: true,
+      now: () => clock,
+      random: () => 0, // 8s jittered sleep (< 10s)
+      sleep: async (ms) => {
+        clock += ms;
+        return true;
+      },
+      runCommand: async (_args, ctx) => {
+        if (ctx.phase === "snapshot-ls") {
+          // 1st snapshot: 500ms; 2nd snapshot: 6s -> pushes clock past 10s deadline!
+          clock += createCalls === 0 ? 500 : 6_000;
+          return makeLsRes([]);
+        }
+        if (ctx.phase === "create") {
+          createCalls++;
+          clock += 500;
+          return makeNoStockRes("4090D");
+        }
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+    assert.equal(createCalls, 1, "MUST NOT spawn attempt 2 after slow snapshot pushed past --max-wait");
+    assert.equal(res.ok, false);
+    assert.equal(res.exitCode, EXIT_CODE.NO_STOCK);
+  }
+
+  // (b) Finding 6: `runName` is surfaced in error.details and error.hint on NETWORK errors and
+  // ambiguous orphan interrupts so the user never stops another agent's `retry-deadbeef`.
+  {
+    const noNameDecision = evaluatePolicy(
+      ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    let observedName = null;
+    const netRes = await runRetryCreate(noNameDecision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      snapshotExisting: false,
+      runCommand: async (args) => {
+        observedName = args.find((a) => a.startsWith("--name="))?.slice(7) ?? null;
+        return {
+          exitCode: 1,
+          signal: null,
+          stdout: JSON.stringify({ ok: false, error: { code: "NETWORK", message: "ECONNRESET" } }),
+          stderr: "",
+        };
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+    });
+    assert.match(observedName ?? "", /^retry-[0-9a-f]{8}$/);
+    assert.equal(netRes.error.details.runName, observedName);
+    assert.ok(netRes.error.hint.includes(observedName));
+  }
+
+  // (c) Finding 7: even if pre-create `snapshot-ls` fails (`beforeUuids === null`), unique
+  // `retry-<hex>` name STILL identifies and auto-stops our own orphan without touching others!
+  {
+    const noNameDecision = evaluatePolicy(
+      ["retry-create", "--gpu", "4090D", "--confirm-billing", "--json"],
+      DEFAULT_POLICY,
+    );
+    const ac = new AbortController();
+    let runNameSent = null;
+    const stopCalls = [];
+    let stopped = false;
+
+    const res = await runRetryCreate(noNameDecision.retryPlan, {
+      policy: DEFAULT_POLICY,
+      snapshotExisting: true,
+      cleanupPollMs: 1,
+      runCommand: async (args, ctx) => {
+        if (ctx.phase === "snapshot-ls") {
+          return { exitCode: 1, signal: null, stdout: "", stderr: "snapshot network flap" };
+        }
+        if (ctx.phase === "create") {
+          runNameSent = args.find((a) => a.startsWith("--name="))?.slice(7);
+          ac.abort("SIGTERM");
+          return { exitCode: 1, signal: null, stdout: "", stderr: "connection dropped" };
+        }
+        if (ctx.phase === "orphan-check-ls") {
+          return makeLsRes([
+            { uuid: "pro-other-h800", name: "colleague", gpuSpec: "h800", gpuNum: 1, status: "running" },
+            { uuid: "pro-other-4090d", name: "retry-deadbeef", gpuSpec: "4090D", gpuNum: 1, status: "running" },
+            { uuid: "pro-ours-no-snap", name: runNameSent, gpuSpec: "4090D", gpuNum: 1, status: "running" },
+          ]);
+        }
+        if (ctx.phase === "cleanup-ls") {
+          return makeLsRes([
+            { uuid: "pro-ours-no-snap", name: runNameSent, gpuSpec: "4090D", gpuNum: 1, status: stopped ? "shutdown" : "running" },
+          ]);
+        }
+        if (ctx.phase === "cleanup-stop") {
+          stopCalls.push(args.at(-1));
+          stopped = true;
+          return makeStopRes(args.at(-1), { stopped: true, status: "shutdown" });
+        }
+        throw new Error(`Unexpected phase: ${ctx.phase}`);
+      },
+      stdout: makeSilentStream(),
+      stderr: makeSilentStream(),
+      installSignalHandlers: false,
+      abortSignal: ac.signal,
+    });
+    assert.deepEqual(stopCalls, ["pro-ours-no-snap"]);
+    assert.equal(res.error.details.abortedAfterCreate, true);
+    assert.equal(res.error.details.instanceUuid, "pro-ours-no-snap");
+    assert.equal(res.error.details.runName, runNameSent);
+    assert.equal(res.error.details.cleanup.stopped, true);
   }
 
   // Sanity check exported constants & helper
