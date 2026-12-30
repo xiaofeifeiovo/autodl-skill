@@ -2,7 +2,7 @@
 
 > **Shell 调用约定**：将下文中的 `<SKILL_ROOT>` 替换为 `SKILL.md` 所在目录的**带引号绝对路径**，直接执行 `node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ...`（不要使用 `CLI="node ..."` + `$CLI`，zsh 默认不做变量分词）。
 >
-> **计费确认提醒**：执行任何 `create`、`start`、`run`、`deploy` 之前，必须先向用户展示操作类型、GPU 规格/卡数、TTL、结束后动作与当前余额并获明确确认，再附加 `--confirm-billing`。
+> **计费确认提醒**：执行任何 `create`、`retry-create`、`start`、`run`、`deploy` 之前，必须先向用户展示操作类型、GPU 规格/卡数、TTL、结束后动作与当前余额并获明确确认，再附加 `--confirm-billing`。
 
 ## 工作流 1A：纯计算一次性任务（无需回传文件，跑完自动关机）
 
@@ -162,19 +162,20 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" rm <id> \
 ## 工作流 6：云端无余量（`NO_STOCK`）→ 有上限自动轮询抢卡（`retry-create`）
 
 > 仅在去掉 `--region` 重试仍无余量、无可复用已关机实例、且**用户明确选择自动轮询或本轮已授权候选列表**后使用。
+>
+> **前台命令超时提示**：默认 `--max-wait 10m` 加上 `--wait`（最长 `10m`）可能超过多数 Agent 客户端的前台 Bash 工具超时（常见 2m 默认 / 10m 上限；超时强杀 `SIGKILL` 会跳过一切清理）。在 Agent 环境下请优先**使用后台模式运行**，或**调小 `--max-wait`（如 `90s`–`3m`）并去掉 `--wait`**（拿到 `uuid` 后再分步 `ls --json` 观察开机）。另外 `--max-wait` 仅约束发起新尝试，单次在途建卡 HTTP 请求（上游超时 30s）可能使实际总耗时略高于上限。
 
 ```bash
-# 场景 A：单卡规格有上限轮询（默认 --interval 15s、--max-wait 10m；抢到后 --wait 等开机就绪）
+# 场景 A：单卡规格有上限轮询（后台模式可用 10m + --wait；前台受限工具建议缩短 --max-wait 且可去掉 --wait）
 node "<SKILL_ROOT>/scripts/autodl-safe.mjs" retry-create \
   --gpu 4090D \
   --interval 15s \
-  --max-wait 10m \
+  --max-wait 3m \
   --ttl 2h \
-  --wait \
   --confirm-billing \
   --json
 
-# 场景 B：按优先级轮询多个已获授权的相近显存备选规格（同轮内按顺序尝试，满轮后带 ±20% 抖动退避）
+# 场景 B：按优先级轮询多个已获授权的相近显存备选规格（同轮内按顺序尝试，满轮后带 ±20% 抖动退避；后台运行可加 --max-wait 10m --wait）
 node "<SKILL_ROOT>/scripts/autodl-safe.mjs" retry-create \
   --gpu-candidates 4090D,4090,3090 \
   --interval 20s \
@@ -184,7 +185,7 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" retry-create \
   --confirm-billing \
   --json
 
-# 若 retry-create 因非 NO_STOCK 错误（如 TIMEOUT/NETWORK）或中断退出，务必立即核查是否有残留实例！
+# 若 retry-create 因非 NO_STOCK 错误（如 TIMEOUT/NETWORK）、宿主机超时或中断退出，务必立即核查是否有残留实例！
 node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 ```
 
@@ -219,7 +220,7 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
      1. 若传了 `--region`，先去掉 `--region` 同规格重试一次（不增加费用）；
      2. 查 `ls --json` 看是否有显存足够的已关机实例可直接 `start` 复用；
      3. 向用户说明当前无余量并给出选项：① 结合 `gpus --json` 选 2–3 个相近显存备选（严禁擅自升级更贵规格）；② 复用已有实例；③ 使用 `retry-create` 有上限轮询（默认 `15s` 间隔、`10m` 上限，硬限 `10s–30m`，支持 `--gpu` 或 `--gpu-candidates`）；④ 暂缓；
-     4. 注意非幂等保护：`retry-create` 只对精确 `NO_STOCK`（退出码 6）重试，遇 `TIMEOUT`/`NETWORK`/`API_ERROR` 等立即中止，此时或中断退出后**必须先运行 `ls --json`** 核查有无残留新实例。
+     4. 注意非幂等与超时保护：`retry-create` 只对精确 `NO_STOCK`（退出码 6）重试，遇 `TIMEOUT`/`NETWORK`/`API_ERROR` 等立即中止；`--max-wait` 仅约束发起新尝试（单次在途 HTTP 建卡请求可能略超上限），且 Agent 前台工具超时可能触发 `SIGKILL` 跳过清理，建议后台运行或缩短 `--max-wait`；任何异常、超时或中断退出后**必须先运行 `ls --json`** 核查有无残留新实例。
 5. **`AUTH_INVALID`（退出码 3）**：
    - 可能是 Token 过期、重置，或 AutoDL 账号尚未完成实名认证（官方开放 API 要求先实名）；
    - 提示用户检查实名状态并在本地终端重新运行 `auth set`。

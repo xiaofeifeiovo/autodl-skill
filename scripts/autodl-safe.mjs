@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  buildAuthSetPayload,
   checkFileTokenShadowed,
   deleteFileToken,
   deleteKeychainToken,
@@ -328,13 +329,13 @@ async function handleAuth(rest) {
 
     emitOutput(
       wantsJson,
-      {
-        saved: true,
+      buildAuthSetPayload({
         storage,
         location,
-        maskedToken: redactToken(token),
-        ...(shadowedByKeychain ? { shadowedByKeychain: true, warning } : {}),
-      },
+        token,
+        shadowedByKeychain,
+        warning,
+      }),
       () => {
         process.stdout.write(`✔ Token 已安全保存到 ${location}（${redactToken(token)}）\n`);
         if (warning) {
@@ -470,8 +471,12 @@ async function main() {
         upstream,
         childEnv,
         policy,
+        wantsJson: decision.wantsJson,
+        emitFinalOutput: true,
       });
-      emitRetryResult(decision.wantsJson, retryResult);
+      if (!retryResult.emitted) {
+        emitRetryResult(decision.wantsJson, retryResult);
+      }
       process.exitCode = retryResult.exitCode;
       return;
     }

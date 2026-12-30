@@ -41,6 +41,63 @@ export const RETRY_CREATE_LIMITS = Object.freeze({
   maxCandidates: 7,
 });
 
+/**
+ * Offline Pro GPU catalog mirrored 1-to-1 from pinned `@minato-aqukin/autodl-cli@0.3.1`
+ * (`src/core/catalog.ts`) so `retry-create` can validate & deduplicate candidates up front
+ * without importing upstream at module load time (preserving `doctor` before `npm ci`).
+ */
+export const PRO_GPU_SPECS = Object.freeze([
+  Object.freeze({
+    id: "h800",
+    displayName: "H800-80G",
+    aliases: Object.freeze(["h800", "h800-80g"]),
+  }),
+  Object.freeze({
+    id: "v-48g",
+    displayName: "4090-48G",
+    aliases: Object.freeze(["4090", "4090-48g", "v-48g"]),
+  }),
+  Object.freeze({
+    id: "4090D",
+    displayName: "4090D",
+    aliases: Object.freeze(["4090d"]),
+  }),
+  Object.freeze({
+    id: "v-48g-350w",
+    displayName: "3090-48G",
+    aliases: Object.freeze(["3090", "3090-48g", "v-48g-350w"]),
+  }),
+  Object.freeze({
+    id: "pro6000-p",
+    displayName: "PRO6000-96G",
+    aliases: Object.freeze(["pro6000", "rtx-pro-6000", "pro6000-96g"]),
+  }),
+  Object.freeze({
+    id: "v-32g-p",
+    displayName: "4080(S)-32G",
+    aliases: Object.freeze(["4080", "4080s", "4080-32g"]),
+  }),
+  Object.freeze({
+    id: "5090-p",
+    displayName: "5090-32G",
+    aliases: Object.freeze(["5090", "5090-32g"]),
+  }),
+]);
+
+export function resolveKnownGpuSpec(input) {
+  if (typeof input !== "string") return undefined;
+  const needle = input.trim().toLowerCase();
+  if (!needle) return undefined;
+  return PRO_GPU_SPECS.find(
+    (spec) =>
+      spec.id.toLowerCase() === needle ||
+      spec.displayName.toLowerCase() === needle ||
+      spec.aliases.some((alias) => alias.toLowerCase() === needle),
+  );
+}
+
+const VALID_GPU_HINT_LIST = PRO_GPU_SPECS.map((s) => `${s.displayName}(${s.id})`).join("、");
+
 export const OFFICIAL_BASE_URL = "https://api.autodl.com";
 
 /** Hard upper ceilings even if ~/.config/autodl-safe/policy.json overrides defaults. */
@@ -885,10 +942,54 @@ function isInsideAllowedWorktreeRoot(candidateCanonical, homeCanonical) {
 }
 
 /**
+ * High-value dot-directories scanned first during bounded nested symlink/hardlink checks
+ * (covers common GNU Stow layouts like `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`
+ * and `~/.config/gh -> ~/dotfiles/gh`, plus hardlinks to nested credentials).
+ */
+const PRIORITY_DOT_DIRS = [
+  ".ssh",
+  ".config",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".cargo",
+  ".azure",
+  ".kaggle",
+  ".wandb",
+  ".claude",
+  ".codex",
+  ".gemini",
+  ".t3",
+  ".huggingface",
+  ".npm",
+  ".local",
+  ".cache",
+];
+
+const SKIP_NESTED_SCAN_DIRS = new Set([".Trash"]);
+const SKIP_NESTED_SUBDIRS = new Map([
+  [".npm", new Set(["_cacache", "_logs", "_npx"])],
+  [".cache", new Set(["pip", "yarn", "Homebrew", "uv", "pnpm", "node-gyp", "typescript"])],
+  // Agent skill symlink registries point to user project repos (not credentials);
+  // skipping them prevents symlinked skills from falsely blocking unrelated workspaces
+  // while keeping `~/.codex/auth.json`, `~/.claude/*`, and `SKILL_ROOT` protected.
+  [".codex", new Set(["skills"])],
+  [".claude", new Set(["skills"])],
+  [".gemini", new Set(["skills"])],
+  [".agents", new Set(["skills"])],
+]);
+const NESTED_SCAN_MAX_DEPTH = 2;
+const NESTED_SCAN_PER_DIR_LIMIT = 500;
+const NESTED_SCAN_TOTAL_LIMIT = 4_000;
+
+/**
  * Enumerate real `~/.*` entries in `homeCanonical` and resolve each one so that
- * symlinked dotfiles (e.g., `~/.aws -> ~/dotfiles/aws`, `~/.zshrc -> ~/dotfiles/zshrc`)
- * and hardlinked dotfiles (e.g., `./notes.txt` hardlinked to `~/.git-credentials`)
- * are protected by canonical path, ancestor (`~/dotfiles`), and `(dev, ino)` checks.
+ * symlinked dotfiles (e.g., `~/.aws -> ~/dotfiles/aws`, `~/.zshrc -> ~/dotfiles/zshrc`),
+ * nested stow symlinks (e.g., `~/.ssh/id_ed25519 -> ~/dotfiles/ssh/id_ed25519`,
+ * `~/.config/gh -> ~/dotfiles/gh`), and hardlinked dotfiles/credentials (including nested
+ * files with `nlink > 1`) are protected by canonical path, ancestor (`~/dotfiles`), and
+ * `(dev, ino)` checks.
  */
 function collectHomeDotSensitiveRoots(homeCanonical) {
   const roots = [];
@@ -904,17 +1005,103 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
     try {
       canonical = resolveCanonicalPath(p);
     } catch {
-      return;
+      return null;
     }
     // Never add `/`, `~`, or an ancestor of `~` (e.g., from a bizarre `~/.loop -> ~` link).
-    if (isSameOrInsidePath(homeCanonical, canonical)) return;
+    if (isSameOrInsidePath(homeCanonical, canonical)) return null;
     roots.push(canonical);
+    return canonical;
   };
 
-  for (const entry of entries) {
-    if (!entry.name.startsWith(".") || entry.name === "." || entry.name === "..") continue;
+  const dotEntries = entries.filter(
+    (entry) => entry.name.startsWith(".") && entry.name !== "." && entry.name !== "..",
+  );
+
+  // Order high-value credential/config dot-directories first so bounded scan budget always covers them.
+  const priorityIndex = new Map(PRIORITY_DOT_DIRS.map((name, idx) => [name, idx]));
+  dotEntries.sort((a, b) => {
+    const pa = priorityIndex.has(a.name) ? priorityIndex.get(a.name) : Number.MAX_SAFE_INTEGER;
+    const pb = priorityIndex.has(b.name) ? priorityIndex.get(b.name) : Number.MAX_SAFE_INTEGER;
+    return pa - pb || a.name.localeCompare(b.name);
+  });
+
+  const visitedDirInos = new Set();
+  let scannedCount = 0;
+
+  const markVisitedDir = (dirPath) => {
+    const info = tryStatDevIno(dirPath);
+    if (!info || !info.isDirectory) return false;
+    const key = `${info.dev}:${info.ino}`;
+    if (visitedDirInos.has(key)) return false;
+    visitedDirInos.add(key);
+    return true;
+  };
+
+  const scanNestedDotDir = (dirPath, topDotName, depth, skipSubs = null) => {
+    if (depth > NESTED_SCAN_MAX_DEPTH || scannedCount >= NESTED_SCAN_TOTAL_LIMIT) return;
+    let dirCanonical;
+    try {
+      dirCanonical = resolveCanonicalPath(dirPath);
+    } catch {
+      return;
+    }
+    if (isSameOrInsidePath(homeCanonical, dirCanonical)) return;
+    if (!markVisitedDir(dirCanonical)) return;
+
+    let children;
+    try {
+      children = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const limit = Math.min(children.length, NESTED_SCAN_PER_DIR_LIMIT);
+    for (let i = 0; i < limit; i++) {
+      if (scannedCount >= NESTED_SCAN_TOTAL_LIMIT) break;
+      const child = children[i];
+      if (child.name === "." || child.name === "..") continue;
+      if (depth === 1 && skipSubs?.has(child.name)) continue;
+
+      const childPath = join(dirPath, child.name);
+      scannedCount++;
+
+      if (child.isSymbolicLink()) {
+        // Protect stow / dotfile symlink targets (and their ancestors like `~/dotfiles`).
+        const targetCanon = addIfSpecific(childPath);
+        if (depth < NESTED_SCAN_MAX_DEPTH && targetCanon) {
+          const targetStat = tryStatDevIno(targetCanon);
+          if (targetStat?.isDirectory) {
+            scanNestedDotDir(targetCanon, topDotName, depth + 1, null);
+          }
+        }
+        continue;
+      }
+
+      if (child.isDirectory()) {
+        if (depth < NESTED_SCAN_MAX_DEPTH) {
+          scanNestedDotDir(childPath, topDotName, depth + 1, null);
+        }
+        continue;
+      }
+
+      if (child.isFile()) {
+        // Protect nested regular files that have hardlinks (`nlink > 1`) pointing in from outside `~/.*`.
+        try {
+          const lst = lstatSync(childPath);
+          if (lst.nlink > 1) {
+            addIfSpecific(childPath);
+          }
+        } catch {
+          // Ignore unreadable/vanished entries.
+        }
+      }
+    }
+  };
+
+  for (const entry of dotEntries) {
     const full = join(homeCanonical, entry.name);
     const allowedSubs = ALLOWED_WORKTREE_PARENTS.get(entry.name);
+    const skipSubs = SKIP_NESTED_SUBDIRS.get(entry.name) ?? null;
 
     if (allowedSubs && !entry.isSymbolicLink() && entry.isDirectory()) {
       // Protect every sibling inside `.t3` / `.codex` except the explicitly allowed worktree roots.
@@ -926,12 +1113,21 @@ function collectHomeDotSensitiveRoots(homeCanonical) {
       }
       for (const sub of subEntries) {
         if (allowedSubs.has(sub.name) && !sub.isSymbolicLink() && sub.isDirectory()) continue;
-        addIfSpecific(join(full, sub.name));
+        const subPath = join(full, sub.name);
+        const subCanon = addIfSpecific(subPath);
+        if (skipSubs?.has(sub.name)) continue;
+        if (subCanon && (sub.isDirectory() || (sub.isSymbolicLink() && tryStatDevIno(subCanon)?.isDirectory))) {
+          scanNestedDotDir(subCanon, entry.name, 2, null);
+        }
       }
       continue;
     }
 
-    addIfSpecific(full);
+    const topCanon = addIfSpecific(full);
+    if (SKIP_NESTED_SCAN_DIRS.has(entry.name)) continue;
+    if (topCanon && (entry.isDirectory() || (entry.isSymbolicLink() && tryStatDevIno(topCanon)?.isDirectory))) {
+      scanNestedDotDir(topCanon, entry.name, 1, skipSubs);
+    }
   }
 
   return roots;
@@ -1057,7 +1253,7 @@ export function assertSafeLocalPath(
         "请只使用具体的项目子目录，避免暴露或覆盖凭证目录、配置目录或 Skill 目录。",
       );
     }
-    if (targetInfo) {
+    if (targetInfo?.isDirectory) {
       const sensAncestors = ancestorDevInos(sensCanonical);
       if (sensAncestors.some((a) => a.dev === targetInfo.dev && a.ino === targetInfo.ino)) {
         throw new PolicyError(
@@ -1641,9 +1837,30 @@ export function parseStrictArgs(argv) {
   };
 }
 
+function validateAndResolveGpuInput(trimmed, { rawList = null } = {}) {
+  if (trimmed.startsWith("-")) {
+    throw new PolicyError(
+      `安全护栏已拦截异常 GPU 候选规格 "${trimmed}"：不允许以 '-' 开头。`,
+      "请检查 GPU 规格名（运行 `gpus --json` 查看）。",
+    );
+  }
+  const spec = resolveKnownGpuSpec(trimmed);
+  if (!spec) {
+    const hasFullWidthSep =
+      /[，、；;]/.test(trimmed) || (typeof rawList === "string" && /[，、；;]/.test(rawList));
+    const sepHint = hasFullWidthSep ? "请使用英文半角逗号 `,` 分隔多个 GPU 规格。" : "";
+    throw new PolicyError(
+      `未知的 GPU 规格 "${trimmed}"`,
+      `${sepHint}${sepHint ? " " : ""}AutoDL Pro 支持的规格：${VALID_GPU_HINT_LIST}（运行 \`gpus --json\` 查看完整别名）。`,
+      { code: "USAGE", exitCode: EXIT_CODE.USAGE },
+    );
+  }
+  return spec;
+}
+
 function parseGpuCandidates(raw) {
   const segments = raw.split(",");
-  const seen = new Set();
+  const seenSpecIds = new Set();
   const candidates = [];
 
   for (const seg of segments) {
@@ -1655,16 +1872,10 @@ function parseGpuCandidates(raw) {
         { code: "USAGE", exitCode: EXIT_CODE.USAGE },
       );
     }
-    if (trimmed.startsWith("-")) {
-      throw new PolicyError(
-        `安全护栏已拦截异常 GPU 候选规格 "${trimmed}"：不允许以 '-' 开头。`,
-        "请检查 --gpu-candidates 列表中的 GPU 规格名。",
-      );
-    }
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      candidates.push(trimmed);
+    const spec = validateAndResolveGpuInput(trimmed, { rawList: raw });
+    if (!seenSpecIds.has(spec.id)) {
+      seenSpecIds.add(spec.id);
+      candidates.push({ label: trimmed, specId: spec.id });
     }
   }
 
@@ -1703,13 +1914,8 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
   let candidates;
   if (hasGpu) {
     const trimmed = subParsed.get("--gpu").trim();
-    if (trimmed.startsWith("-")) {
-      throw new PolicyError(
-        `安全护栏已拦截异常 GPU 规格 "${trimmed}"：不允许以 '-' 开头。`,
-        "请传入有效的 GPU 规格名（运行 `gpus --json` 查看）。",
-      );
-    }
-    candidates = [trimmed];
+    const spec = validateAndResolveGpuInput(trimmed);
+    candidates = [{ label: trimmed, specId: spec.id }];
   } else {
     candidates = parseGpuCandidates(subParsed.get("--gpu-candidates"));
   }
@@ -1794,7 +2000,7 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
   // so every guardrail (allowedGpus, maxTtl, maxGpus, maxDiskGb, minBalanceYuan,
   // canonical `--opt=val` reconstruction) is verified before any attempt runs.
   const candidatePlans = [];
-  for (const candidateGpu of candidates) {
+  for (const { label: candidateGpu, specId } of candidates) {
     const candidateDecision = evaluatePolicy(
       [...childGlobalArgs, "create", `--gpu=${candidateGpu}`, ...sharedCreateFlags],
       policy,
@@ -1802,10 +2008,15 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
     );
     candidatePlans.push({
       gpu: candidateGpu,
+      specId,
       forwardArgs: candidateDecision.forwardArgs,
       injected: candidateDecision.injected,
     });
   }
+
+  const effectiveTtl = subParsed.get("--ttl") ?? policy.defaultTtl;
+  const ttlSeconds = parseDurationSeconds(effectiveTtl);
+  const instanceName = subParsed.has("--name") ? subParsed.get("--name") : null;
 
   return {
     commandKey: "retry-create",
@@ -1826,6 +2037,8 @@ function evaluateRetryCreatePlan({ globalParsed, subParsed, wantsJson, policy, p
       wait: subParsed.get("--wait") === true,
       wantsJson,
       childGlobalArgs,
+      ttlSeconds,
+      name: instanceName,
     },
   };
 }
@@ -2056,7 +2269,15 @@ export function evaluatePolicy(
 
     if (subParsed.has("--gpu") && Array.isArray(policy.allowedGpus) && policy.allowedGpus.length > 0) {
       const requested = String(subParsed.get("--gpu")).trim().toLowerCase();
-      if (!policy.allowedGpus.includes(requested)) {
+      const requestedSpec = resolveKnownGpuSpec(requested);
+      const isAllowed = policy.allowedGpus.some((entry) => {
+        const normEntry = String(entry).trim().toLowerCase();
+        if (normEntry === requested) return true;
+        if (!requestedSpec) return false;
+        const entrySpec = resolveKnownGpuSpec(normEntry);
+        return entrySpec ? entrySpec.id === requestedSpec.id : false;
+      });
+      if (!isAllowed) {
         throw new PolicyError(
           `安全护栏已拦截：GPU 规格 "${subParsed.get("--gpu")}" 不在允许列表 [${policy.allowedGpus.join(", ")}] 中。`,
           "请改用允许的 GPU 规格，或由人工更新 ~/.config/autodl-safe/policy.json。",

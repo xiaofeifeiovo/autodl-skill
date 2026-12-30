@@ -242,6 +242,27 @@ export function checkFileTokenShadowed({
   return Boolean(keychainReader());
 }
 
+/**
+ * Build the structured `auth set` response payload, preserving `warning` whenever set
+ * (including when Keychain inspection fails and `shadowedByKeychain` is false).
+ */
+export function buildAuthSetPayload({
+  storage,
+  location,
+  token,
+  shadowedByKeychain = false,
+  warning = undefined,
+}) {
+  return {
+    saved: true,
+    storage,
+    location,
+    maskedToken: redactToken(token),
+    ...(shadowedByKeychain ? { shadowedByKeychain: true } : {}),
+    ...(warning ? { warning } : {}),
+  };
+}
+
 export function readFileToken(home = realUserHome()) {
   const file = fallbackTokenPath(home);
   const content = readStrictPrivateFile(file, home, "Token 文件");

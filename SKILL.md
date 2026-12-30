@@ -52,7 +52,7 @@ description: >-
    1. 若刚才传了 `--region`，先去掉 `--region` 同规格重试一次（不增加费用，禁止无限重试）；
    2. 查 `ls --json` 看是否有显存足够的已关机实例可复用；
    3. 向用户汇报无余量，给出明确选项：**① 换备选卡**（结合 `gpus --json` 给 2–3 个相近显存备选，严禁擅自升级更贵规格）；**② 复用已有实例**；**③ 开启有上限自动轮询重试（`retry-create`，默认间隔 `15s`、总上限 `10m`）**；**④ 暂缓**；
-   4. 仅当用户明确选择自动重试或本轮已事先授权备选列表时，调用 `retry-create`（支持 `--gpu <spec>` 或 `--gpu-candidates <a,b,c>`，须带 `--confirm-billing`）；若 `retry-create` 因非 `NO_STOCK` 错误或中断退出，**立即运行 `ls --json`** 核查有无残留实例。
+   4. 仅当用户明确选择自动重试或本轮已事先授权备选列表时，调用 `retry-create`（支持 `--gpu <spec>` 或 `--gpu-candidates <a,b,c>`，须带 `--confirm-billing`）；**注意宿主超时限制**：默认 `--max-wait 10m` 叠加 `--wait`（最长 `10m`）会超过多数 Agent 前台命令超时（常见 2m 默认 / 10m 上限，超时 `SIGKILL` 无法触发清理），执行前须使用客户端的**后台命令模式**，或缩短 `--max-wait`（如 `90s`–`5m`）并/或去掉 `--wait` 改为后续自行轮询 `ls --json`；若 `retry-create` 因非 `NO_STOCK` 错误、超时或中断退出，**立即运行 `ls --json`** 核查有无残留实例。
 
 ## 标准执行步骤
 
@@ -82,7 +82,7 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" account --json
 | **纯计算一次性任务（无需回传文件）** | `run "<cmd>" --gpu 4090 --sync ./src --ttl 2h --confirm-billing`（默认 `--on-finish poweroff`） |
 | **需回传产物的任务（安全下载）** | `run "<cmd>" --gpu 4090 --sync ./src --on-finish keep --ttl 2h --confirm-billing` → `queue add <id> <remote> ./outputs --download --checksum --wait` → `queue ls` 核验 `skipped: []` → `stop <id>` → `ls` 核验 `shutdown` |
 | 长期调试：建卡 → 执行 → 关机 | `create --gpu 4090 --ttl 2h --wait --confirm-billing` → `push` / `exec` → `stop <id>` → `ls` 核验 `shutdown` |
-| 云端无余量：有上限轮询抢卡 | `retry-create (--gpu 4090D \| --gpu-candidates 4090D,4090,3090) [--interval 15s] [--max-wait 10m] --ttl 2h --wait --confirm-billing`（仅获用户授权后使用；异常/中断退出须 `ls` 核查） |
+| 云端无余量：有上限轮询抢卡 | `retry-create (--gpu 4090D \| --gpu-candidates 4090D,4090,3090) [--interval 15s] [--max-wait 10m] --ttl 2h [--wait] --confirm-billing`（仅获用户授权后使用；前台超时短时请后台运行或缩短 `--max-wait` / 去掉 `--wait`；异常或中断退出须 `ls` 核查） |
 | 复用已有已关机实例 | `start <id> --ttl 2h --wait --confirm-billing`（检查 `inInstanceTimer`）→ `exec <id> "<cmd>"` → `stop <id>` → `ls` 核验 `shutdown` |
 | 部署公开 Git 仓库 | `deploy owner/repo --gpu 4090 --start "<cmd>" --ttl 2h --confirm-billing` → `ls` 核验 `shutdown` |
 | 续传/安全目录传输 | `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` |
