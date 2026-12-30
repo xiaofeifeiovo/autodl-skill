@@ -27,23 +27,23 @@
 | `regions` | `--json` | 内置地区代码列表（无需 Token） |
 | `images` | `--base` / `--page <n>` / `--page-size <n>` | 私有镜像列表；加 `--base` 查看内置公共基础镜像（无需 Token） |
 | `guard list` | `--json` | 查看本机 TTL 实例台账（无需 Token） |
-| `guard sweep` | `--json` | 立即关闭台账中已超过 TTL 且仍在运行的实例 |
 | `files ls <id> [remote]` | `--json` | 列出远端目录（默认 `/root/autodl-tmp`，单层不递归；禁止 `--start`） |
-| `queue ls` | `--json` | 列出传输队列任务及 `result.skipped`（**释放前必须检查 `result.skipped: []`**） |
+| `queue ls` | `--json` | 列出传输队列任务及 `result.skipped`（释放前须核验 `result.skipped` 中无异常/符号链接跳过） |
 
 ### 生命周期与远程执行
 
 | 命令 | 常用参数 | 护栏行为 |
 |---|---|---|
-| `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--cuda <v>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] [--wait] [--no-stock-check] --confirm-billing` | 须先获用户确认并传 `--confirm-billing`；自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5` |
-| `start <id>` | `[--ttl 2h] [--start-command <cmd>] [--wait] --confirm-billing` | 须传 `--confirm-billing`；自动补 `--ttl` 并限制不超过 `maxTtl`；**注意检查返回的 `inInstanceTimer` 是否为 `true`** |
+| `create` | `--gpu <spec> [--num 1] [--image <uuid>] [--cuda <v>] [--region <code...>] [--disk 0] [--name <name>] [--ttl 2h] [--wait] [--no-stock-check] --confirm-billing` | 须先获用户确认并传 `--confirm-billing`；自动补 `--ttl`（默认 `2h`，上限 `4h`）；`--num <= 1`；`--disk <= 100`；`--min-balance >= 5`（注：`maxGpus`/`allowedGpus` 仅作用于新创建实例） |
+| `start <id>` | `[--ttl 2h] [--start-command <cmd>] [--wait] --confirm-billing` | 须传 `--confirm-billing`；自动补 `--ttl` 并限制不超过 `maxTtl`（上游开机不检查余额）；**注意检查返回的 `inInstanceTimer` 是否为 `true`** |
 | `stop <id>` | `--json` | 发起关机（**不可仅凭 `stopped: true` 结束，必须接着运行 `ls --json` 验证 `status === "shutdown"`**） |
 | `rm <id>` / `release <id>` | `--confirm-downloaded --confirm-no-reuse --yes --json` | **有条件释放（不可逆）**：须先 `stop` 并通过 `ls --json` 确认 `status === "shutdown"`；强制要求三个确认参数，禁用 `--force`（也可在 `policy.json` 设 `allowRelease: false` 彻底关闭） |
 | `exec <id> <cmd...>` | `[--cwd <dir>] [--timeout 30m] [--env=KEY=VALUE] [--pty]` | 禁止 `--start`；默认走 `bash -lc` 登录 shell；透传远程退出码（支持 `--` 后传递带 `-` 的远端参数） |
 | `run <cmd...>` | `--gpu <spec> [--sync <dir>] [--workdir <dir>] [--ttl 2h] [--on-finish poweroff\|keep] [--timeout <dur>] [--env=KEY=VALUE] --confirm-billing` | 须传 `--confirm-billing`；自动补/限制 TTL、GPU、磁盘、余额；**禁用 `--pull`/`--pull-to` 与 `--on-finish release`**；校验 `--sync` 本地路径；**结束后必须用 `ls --json` 验证 `shutdown`** |
-| `deploy <repo>` | `--gpu <spec> \| --instance <id> [--branch <b>] [--dir <d>] [--setup <cmd>\|--no-setup] [--start <cmd>] [--detach] [--no-accel] [--no-stock-check] [--ttl 2h] [--on-finish poweroff\|keep] [--env=KEY=VALUE] --confirm-billing` | 须传 `--confirm-billing`；自动补/限制 TTL 等；禁用 `--git-token` 与 `--on-finish release`；隔离本机 `GITHUB_TOKEN`；非 `--detach` 结束后须用 `ls --json` 核验 `shutdown` |
+| `deploy <repo>` | `--gpu <spec> \| --instance <id> [--branch <b>] [--dir <d>] [--setup <cmd>\|--no-setup] [--start <cmd>] [--detach] [--no-accel] [--no-stock-check] [--ttl 2h] [--on-finish poweroff\|keep] [--env=KEY=VALUE] --confirm-billing` | 须传 `--confirm-billing`；自动补/限制 TTL 等（注：复用 `--instance` 时上游不检查余额）；禁用 `--git-token` 与 `--on-finish release`；隔离本机 `GITHUB_TOKEN`；非 `--detach` 结束后须用 `ls --json` 核验 `shutdown` |
 | `guard ttl <id> <dur>` | `--json` | 重设运行中实例的 TTL（上限受 `maxTtl` 限制；延长计费须经用户确认，**并检查返回 `inInstanceTimer` 是否为 `true`**） |
 | `guard idle <id>` | `[--threshold 5] [--samples 6] [--interval 1m] [--dry-run]` | 持续采样 `nvidia-smi` GPU 利用率，闲置自动关机 |
+| `guard sweep` | `--json` | **写操作（会关机）**：立即关闭本机台账中已超过 TTL 且仍在运行的实例 |
 | `image save <id> <name>` | `--json` | 将实例系统盘保存为私有镜像（不含 `/root/autodl-tmp` 数据盘） |
 
 ### 文件与队列传输
@@ -52,8 +52,8 @@
 |---|---|
 | `files mkdir <id> <remote>` | 在实例上创建目录（禁止 `--start`） |
 | `files mv <id> <from> <to>` | 同端移动/改名，不覆盖已有目标（禁止 `--start`） |
-| `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` | **唯一允许的安全下载通道**（亦支持大文件上传）：带 `safeName` 路径安全检查、断点续传和 SHA-256 校验。注意：下载会保留 `<src>` 基名（如 `/remote/outputs` 到 `./outputs` 会写入 `./outputs/outputs`，想落盘为 `./outputs` 请传 `.`），且下载目标必须位于当前项目工作目录内；**完成后务必检查 `queue ls --json` 中 `result.skipped` 为空** |
-| `queue resume <jobId>` / `queue cancel <jobId>` / `queue resolve <jobId> <overwrite\|skip\|keep-both> [--all]` | 恢复、取消或解决队列文件冲突 |
+| `queue add <id> <src> <dst> [--download] [--sync] [--checksum] --wait` | **唯一允许的安全下载通道**（亦支持大文件上传）：带 `safeName` 路径安全检查、断点续传和 SHA-256 校验。注意：下载会保留 `<src>` 基名（如 `/remote/outputs` 到 `./outputs` 会写入 `./outputs/outputs`，想落盘为 `./outputs` 请传 `.`），且下载目标必须位于当前项目工作目录内；若目标已有同名文件会以退出码 `1` 停在 `conflict` 状态；**完成后务必检查 `queue ls --json` 中 `result.skipped` 无异常跳过**（全新非 `--sync` 下载应为 `[]`，`--sync` 或续传也会包含未变更文件） |
+| `queue resume <jobId>` / `queue cancel <jobId>` / `queue resolve <jobId> <overwrite\|skip\|keep-both> [--all]` | 恢复、取消或解决队列文件冲突（`resume`/`resolve` 执行前会重新校验持久化记录中的本地路径安全性） |
 | `push <id> <local> [remote]` | SFTP 上传（默认目标 `/root/autodl-tmp/autodl-cli`，自动忽略 `.git`/`node_modules`/`.venv`；禁止 `--start` 与敏感目录上传；多忽略规则请重复传 `--ignore=*.tmp --ignore=*.log`） |
 
 > **多值参数规范写法**：`--env=KEY=VALUE`、`--region=westDC3`、`--ignore=*.tmp` 在重复指定时每次携带一个值（例如 `--env=HF_HOME=/root/autodl-tmp/hf --env=CUDA_VISIBLE_DEVICES=0`）；wrapper 会以规范 `--opt=value` + `--` 位置参数形式转发给上游 CLI。
@@ -65,7 +65,7 @@
 - **拦截的参数**：
   `--token`、`--base-url`、`--no-sweep`、`--show-password`、`--git-token`、`--on-finish release`、`rm --force`、`run --pull`、`run --pull-to`，`exec`/`push`/`files` 上的 `--start`，以及未知参数、重复单值参数、组合短参数（如 `-y-force`）、`-` 开头选项值与混合参数 `--help`。
 - **子进程环境变量白名单**：
-  子进程仅继承 `PATH`/`USER`/`LOGNAME`/`SHELL`/`TERM`/`LANG`/`LC_ALL`/`LC_CTYPE`/`TMPDIR`/`TZ`/`NO_COLOR`/`FORCE_COLOR`/`COLORTERM`，强制固定 `HOME` 为系统真实主目录、`AUTODL_CONFIG_DIR` 为真实主目录下的 `~/.config/autodl-cli`、`AUTODL_BASE_URL=https://api.autodl.com`，彻底剥离 `NODE_OPTIONS`、`XDG_CONFIG_HOME`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、代理变量及宿主 `GIT_TOKEN`/`GITHUB_TOKEN`/`GITEE_TOKEN`。
+  子进程仅继承 `PATH`/`USER`/`LOGNAME`/`SHELL`/`TERM`/`LANG`/`LC_ALL`/`LC_CTYPE`/`TMPDIR`/`TZ`/`NO_COLOR`/`FORCE_COLOR`/`COLORTERM`，强制固定 `HOME` 为系统真实主目录、`AUTODL_CONFIG_DIR` 为真实主目录下的 `~/.config/autodl-cli`、`AUTODL_BASE_URL=https://api.autodl.com`，彻底剥离 `NODE_OPTIONS`、`NODE_EXTRA_CA_CERTS`（企业 TLS 拦截代理环境需留意）、`XDG_CONFIG_HOME`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、代理变量及宿主 `GIT_TOKEN`/`GITHUB_TOKEN`/`GITEE_TOKEN`。
 
 ## 4. 内置 Pro GPU 规格与可建地区
 

@@ -23,13 +23,13 @@
 
 | 风险类别 | `autodl-safe` 代码层防护 |
 |---|---|
-| **凭证防泄露与固定 API 地址** | macOS 默认存系统 Keychain（通过 `/usr/bin/security -i` + `-X` 十六进制走 stdin 写入并回读校验，零 argv 暴露）；备用文件采用原子 `0600` 写入并拒绝符号链接；API 地址硬编码固定为 `https://api.autodl.com`（彻底移除自定义 baseUrl，且向子进程显式注入 `AUTODL_BASE_URL`）；通过 `os.userInfo().homedir` 解析真实主目录，不受 `HOME`/`XDG_CONFIG_HOME`/`AUTODL_CONFIG_DIR` 环境变量劫持 |
-| **子进程环境白名单** | 子进程仅继承最小白名单环境变量（`PATH`/`LANG`/`TERM` 等），强制剥离 `NODE_OPTIONS`、`XDG_CONFIG_HOME`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、代理变量及宿主 `GIT_TOKEN`/`GITHUB_TOKEN`/`GITEE_TOKEN`（禁用 `--git-token`） |
+| **凭证防泄露与固定 API 地址** | macOS 默认存系统 Keychain（通过 `/usr/bin/security -i` + `-X` 十六进制走 stdin 写入并回读校验，零 argv 暴露；仅将退出码 `44` 视为未配置，锁屏/拒绝访问不会静默回退到其他文件）；备用文件采用原子 `0600` 写入（允许用户自有的 `~/.config` 软链，其子目录/文件严禁软链）；API 地址硬编码固定为 `https://api.autodl.com`（彻底移除自定义 baseUrl，且向子进程显式注入 `AUTODL_BASE_URL`）；通过 `os.userInfo().homedir` 解析真实主目录，不受 `HOME`/`XDG_CONFIG_HOME`/`AUTODL_CONFIG_DIR` 环境变量劫持 |
+| **子进程环境白名单** | 子进程仅继承最小白名单环境变量（`PATH`/`LANG`/`TERM` 等），强制剥离 `NODE_OPTIONS`、`NODE_EXTRA_CA_CERTS`（若处于企业 TLS 拦截代理网络请注意此限制）、`XDG_CONFIG_HOME`、`AUTODL_NO_SWEEP`、`AUTODL_MIN_BALANCE`、代理变量及宿主 `GIT_TOKEN`/`GITHUB_TOKEN`/`GITEE_TOKEN`（禁用 `--git-token`） |
 | **严格 Schema 解析与规范重建** | 绝不透传原始 argv：按 `@minato-aqukin/autodl-cli@0.3.1` 逐命令 Schema 校验选项类型、数量与位置参数，拦截未知参数、重复单值参数、组合短参数（如 `-y-force`）、`-` 开头选项值（如 `--name --ttl=2h`、`--lang --`）及混合参数 `--help`；统一重建为 `--opt=val` + `--` 位置参数后再转发 |
-| **上游版本精确锁定** | 仅加载本仓库 `node_modules/@minato-aqukin/autodl-cli` 且校验 `package.json` 版本严格为 `0.3.1`，移除 `AUTODL_CLI_BIN` / 相邻目录 / `PATH` 隐式回退 |
-| **不可逆操作与计费护栏** | 禁用 `files rm`、`guard cancel`、`--on-finish release`、`rm --force`；`create`/`start`/`run`/`deploy` 强制 `--confirm-billing`，缺失 `--ttl` 时自动补全（默认 `2h`，上限 `4h`），限制 `--num ≤ 1`、`--disk ≤ 100GB`、`--min-balance ≥ ¥5`；`rm`/`release` 须先 `stop` 确认 `shutdown` 且显式传 `--confirm-downloaded --confirm-no-reuse --yes`；POSIX 独立进程组（`detached: true`）确保 Ctrl-C 仅向子进程发送一次 `SIGINT`，让上游优雅执行 `power_off` |
-| **SFTP 穿越与本地路径保护** | 拦截缺少 SFTP `safeName()` 校验的 `pull` 与 `run --pull`/`--pull-to`（统一改用 `queue add --download --checksum --wait`）；通过支持悬空链接的规范路径解析、大小写折叠（macOS/Windows）与 `(dev, ino)` 校验拦截敏感目录、Shell 配置文件、LaunchAgents 及本 Skill 目录；下载目标严格限定在当前安全项目工作目录内 |
-| **策略文件 Fail-Closed** | `~/.config/autodl-safe/policy.json` 拒绝符号链接与过宽权限，任何未知键、错误类型（如 `"allowRelease": "false"`）、超上限值或空 `allowedGpus: []` 均直接报错拒绝执行，不再静默忽略 |
+| **上游版本精确锁定** | 仅加载本仓库 `node_modules/@minato-aqukin/autodl-cli`（校验包目录自身与入口文件 `realpath` 均位于本仓库 `node_modules` 内且版本严格为 `0.3.1`），移除 `AUTODL_CLI_BIN` / 相邻目录 / `PATH` 隐式回退 |
+| **不可逆操作与计费护栏** | 禁用 `files rm`、`guard cancel`、`--on-finish release`、`rm --force`；`create`/`start`/`run`/`deploy` 强制 `--confirm-billing`，缺失 `--ttl` 时自动补全（默认 `2h`，上限 `4h`）；新建实例限制 `--num ≤ 1`、`--disk ≤ 100GB`、`--min-balance ≥ ¥5`（注：`start` 与 `deploy --instance` 复用已有实例时上游不检查余额，且 `maxGpus`/`allowedGpus` 仅作用于新创建实例）；`rm`/`release` 须先 `stop` 确认 `shutdown` 且显式传 `--confirm-downloaded --confirm-no-reuse --yes`；POSIX 独立进程组（`detached: true`）将 `SIGHUP`/`SIGQUIT` 转为 `SIGTERM`，30 秒宽限期内吸收重复信号，防止中断或终端关闭时跳过 `power_off` |
+| **SFTP 穿越与本地路径保护** | 拦截缺少 SFTP `safeName()` 校验的 `pull` 与 `run --pull`/`--pull-to`（统一改用 `queue add --download --checksum --wait`）；拦截主目录下所有隐藏路径（`~/.*`，覆盖全部凭证/Shell/工具配置）、整个 `~/Library`、系统目录与本 Skill 目录，支持悬空链接解析、大小写折叠与 `(dev, ino)` 校验，并将校验后的绝对路径直接转发给上游（消除 `~` 展开差异）；`queue resume`/`resolve` 执行前重检持久化任务路径；下载目标严格限定在当前安全工作目录内 |
+| **策略文件 Fail-Closed** | `~/.config/autodl-safe/policy.json` 拒绝符号链接与过宽权限（允许用户自有 `~/.config` 软链），任何未知键、错误类型（如 `"allowRelease": "false"`）、超上限值或空 `allowedGpus: []` 均直接报错拒绝执行，不再静默忽略 |
 
 ## 目录结构
 

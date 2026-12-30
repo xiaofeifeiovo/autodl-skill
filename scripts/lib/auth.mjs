@@ -11,6 +11,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeSync,
 } from "node:fs";
 import { userInfo } from "node:os";
@@ -18,6 +19,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 export const KEYCHAIN_SERVICE = "autodl-safe-token";
 export const SECURITY_BIN = "/usr/bin/security";
+/** macOS Security.framework errSecItemNotFound exit status from `/usr/bin/security`. */
+export const KEYCHAIN_ERR_ITEM_NOT_FOUND = 44;
 
 const OPEN_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
@@ -72,6 +75,11 @@ function isMacOS(platform = process.platform) {
 /**
  * Verify that no existing path component between `baseDir` and `targetPath`
  * (inclusive) is a symbolic link, and that existing intermediate components are directories.
+ *
+ * Exception: a top-level `<baseDir>/.config` symlink (common with dotfile managers)
+ * is permitted ONLY when the resolved directory is owned by the current OS user and
+ * not group/world-writable. Every child inside `.config` (`autodl-safe`, `autodl-cli`,
+ * `policy.json`, `token`, `config.json`) still strictly forbids symlinks.
  */
 export function assertNoSymlinksUnderBase(targetPath, baseDir, { expectTargetFile = true } = {}) {
   const baseResolved = resolve(baseDir);
@@ -93,6 +101,30 @@ export function assertNoSymlinksUnderBase(targetPath, baseDir, { expectTargetFil
       throw err;
     }
     if (st.isSymbolicLink()) {
+      // Allow a user-owned, non-group/world-writable `.config` directory symlink.
+      if (i === 0 && parts[0] === ".config" && !isLast) {
+        let resolvedSt;
+        try {
+          resolvedSt = statSync(cursor);
+        } catch (err) {
+          throw new Error(`符号链接配置目录无法访问：${cursor}（${err.message}）`);
+        }
+        if (!resolvedSt.isDirectory()) {
+          throw new Error(`符号链接配置目录目标不是目录：${cursor}`);
+        }
+        if (process.platform !== "win32") {
+          const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+          if (myUid !== null && resolvedSt.uid !== myUid) {
+            throw new Error(`拒绝访问非当前用户所有的 .config 符号链接目录：${cursor}`);
+          }
+          if ((resolvedSt.mode & 0o022) !== 0) {
+            throw new Error(
+              `拒绝访问权限过宽的 .config 符号链接目录：${cursor}（当前权限 ${(resolvedSt.mode & 0o777).toString(8)}）`,
+            );
+          }
+        }
+        continue;
+      }
       throw new Error(`拒绝访问符号链接路径：${cursor}`);
     }
     if (!isLast && !st.isDirectory()) {
@@ -146,8 +178,14 @@ export function readKeychainToken({ execFileSyncImpl = execFileSync, platform = 
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
     ).trim();
     return out || null;
-  } catch {
-    return null;
+  } catch (err) {
+    if (err?.status === KEYCHAIN_ERR_ITEM_NOT_FOUND) {
+      return null;
+    }
+    const statusText = typeof err?.status === "number" ? `退出码 ${err.status}` : err?.message ?? "未知错误";
+    throw new Error(
+      `读取 macOS Keychain 失败（${statusText}）：钥匙串可能已锁定或访问被拒绝，已阻止静默回退到其他凭证来源。请解锁钥匙串或重新运行 auth set。`,
+    );
   }
 }
 
@@ -187,8 +225,12 @@ export function deleteKeychainToken({ execFileSyncImpl = execFileSync, platform 
       { stdio: ["ignore", "ignore", "ignore"] },
     );
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (err?.status === KEYCHAIN_ERR_ITEM_NOT_FOUND) {
+      return false;
+    }
+    const statusText = typeof err?.status === "number" ? `退出码 ${err.status}` : err?.message ?? "未知错误";
+    throw new Error(`删除 macOS Keychain 条目失败（${statusText}）：请检查钥匙串解锁与访问权限。`);
   }
 }
 

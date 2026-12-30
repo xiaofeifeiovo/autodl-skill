@@ -174,15 +174,16 @@ node "<SKILL_ROOT>/scripts/autodl-safe.mjs" ls --json
 
 ## AutoDL 平台常见坑位与排障
 
-1. **绝不盲信单次 `stopped: true` 或异常返回**：
-   - 上游 `stop` 在状态查询失败时可能仍返回 `stopped: true, status: "unknown"`（退出码 0）；`run`/`deploy` 报错或中断时 JSON 可能不含 `data.cleanup` 和实例 ID。
-   - **唯一可靠标准**：每次 `stop`、`run`、`deploy` 或任意计费命令失败/超时/中断后，立即运行 `ls --json` 并确认实例 `status === "shutdown"`；若为 `"shutting_down"` 则稍等再查，若仍在 `"running"` 则补发 `stop <id> --json`。
+1. **绝不盲信单次 `stopped: true` 或异常返回（含宿主超时强杀）**：
+   - 上游 `stop` 在状态查询失败时可能仍返回 `stopped: true, status: "unknown"`（退出码 0）；`run`/`deploy` 报错或中断时 JSON 可能不含 `data.cleanup` 和实例 ID；宿主机/工具超时发送的 `SIGKILL` 无法被 wrapper 捕获，可能遗留后台 `run` 进程或仍在计费的实例。
+   - **唯一可靠标准**：每次 `stop`、`run`、`deploy` 或任意计费命令失败/超时/中断后，**重试前必须立即运行 `ls --json`** 确认实例 `status === "shutdown"`；若为 `"shutting_down"` 则稍等再查，若仍在 `"running"` 则补发 `stop <id> --json`。
 2. **`inInstanceTimer: false`（定时器未写入实例内部）**：
    - `start` 与 `guard ttl` 在 SSH 短暂失败时仍可能成功返回，但 `data.inInstanceTimer` 为 `false`（只有本机台账记录，若本机离线/休眠则不会自动关机）。
    - 解决：立刻重试 `guard ttl <id> <dur> --json` 直到 `inInstanceTimer: true`，否则不要无人值守离开，应先 `stop <id>`。
-3. **`queue add --download` 的基名保留与符号链接跳过**：
+3. **`queue add --download` 的基名保留、同名冲突与符号链接跳过**：
    - `queue add <id> /root/autodl-tmp/project/outputs ./outputs --download` 会把远端目录基名 `outputs` 放进目标目录，最终路径是 `./outputs/outputs`；希望落盘到 `./outputs` 时，本地目标应传 `.`。
-   - `queue` 会跳过远端符号链接并仍将任务标记为 `completed`，且 `queue add --wait` 输出不显示 `result.skipped`、`--checksum` 只校验实际传输的文件。释放实例前务必运行 `queue ls --json` 确认 `result.skipped` 为 `[]` 并对照远端文件列表复核。
+   - **重复下载同名冲突**：若目标目录已存在同名文件（且未加 `--sync`），`queue add --wait` 会以退出码 `1` 停在 `conflict` 状态。用 `queue ls --json` 拿到 `jobId`，再用 `queue resolve <jobId> overwrite|skip|keep-both --all --json` 处理并等待完成（`resolve`/`resume` 前会重新校验持久化任务路径）。
+   - **`result.skipped` 核验**：`queue` 会跳过远端符号链接并仍将任务标记为 `completed`，且 `queue add --wait` 输出不显示 `result.skipped`、`--checksum` 只校验实际传输的文件。释放实例前务必运行 `queue ls --json`：全新非 `--sync` 下载要求 `result.skipped` 为 `[]`；若使用了 `--sync` 或续传，`result.skipped` 也会包含未变更文件，须逐项确认无符号链接或异常跳过，并对照远端文件列表复核。
 4. **`NO_STOCK`（退出码 6）**：
    - `stock` 返回的是弹性部署库存，与 Pro 实例实际余量不严格一致；
    - 解决：不要指定 `--region`，或经用户确认后切换同类显存 GPU（例如 `4090D` ↔ `4090` ↔ `3090` ↔ `4080`）。

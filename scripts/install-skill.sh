@@ -26,11 +26,6 @@ usage() {
 EOF
 }
 
-if [[ $# -eq 0 ]]; then
-  INSTALL_AGY=1
-  INSTALL_CODEX=1
-fi
-
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --agy) INSTALL_AGY=1 ;;
@@ -44,6 +39,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ "$INSTALL_AGY" -eq 0 && "$INSTALL_CODEX" -eq 0 && "$INSTALL_CLAUDE" -eq 0 ]]; then
+  INSTALL_AGY=1
+  INSTALL_CODEX=1
+fi
 
 if [[ "$RUN_NPM" -eq 1 ]]; then
   echo "正在按 package-lock.json 精确安装依赖 (npm ci)..."

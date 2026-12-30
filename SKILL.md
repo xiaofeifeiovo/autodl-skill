@@ -20,7 +20,7 @@ description: >-
    node "<SKILL_ROOT>/scripts/autodl-safe.mjs" auth set
    ```
    > **安全边界说明**：`autodl-safe` 在同用户共享 Shell 环境下提供的是防误操作、防超支、防误删、防 Token 泄露进仓库/对话/argv 的代码层护栏，并非 OS/VM 级强制沙箱；Agent 仍必须严格遵守本规则，不得绕过封装。
-2. **只调用 `autodl-safe.mjs` 且始终加 `--json`**：禁止绕过封装直接调用原始 `autodl` 或 `/usr/bin/security`，禁止尝试修改 `~/.config/autodl-safe/policy.json`。`--json` 模式下 stdout 为纯 JSON（`{"ok": true, "data": ...}` 或 `{"ok": false, "error": ...}`）。
+2. **只调用 `autodl-safe.mjs`，除 `<cmd> --help` 外始终加 `--json`**：禁止绕过封装直接调用原始 `autodl` 或 `/usr/bin/security`，禁止尝试修改 `~/.config/autodl-safe/policy.json`。`--json` 模式下 stdout 为纯 JSON（`{"ok": true, "data": ...}` 或 `{"ok": false, "error": ...}`）；查看子命令帮助时仅传 `<cmd> --help`（不混用 `--json`）。
    - 注意：`exec`、`run`、`deploy` 会**透传远端进程退出码**（例如退出码 `5` 可能来自远端命令，而非 `GUARD_BLOCKED` / `INSUFFICIENT_BALANCE`），务必以 stdout JSON 中的 `ok`、`error.code` 与 `data.exitCode` 为准。
 3. **计费前必须获用户明确确认（硬规则）**：
    - 在执行**任何会启动或维持计费的命令（`create`、`start`、`run`、`deploy`）之前**，除非用户在本轮对话中已经明确指定了全部关键参数并直接授权开机，否则**必须先向用户列出并获得明确同意**：
@@ -35,12 +35,12 @@ description: >-
      - 正在执行计算、安装环境、上传/下载数据，或用户明确要求保持开机时，保持运行并始终带合理 `--ttl` 兜底（默认 `2h`，上限默认 `4h`）。
      - **检查 `inInstanceTimer`**：`start` 与 `guard ttl` 即使成功退出，也可能返回 `inInstanceTimer: false`（表示仅写入本机台账、实例内定时关机未生效）；若 `inInstanceTimer` 为 `false`，离开或无人值守前必须重试 `guard ttl <id> <dur> --json` 或先 `stop <id> --json`。
      - **绝不盲信单次返回里的 `stopped: true` 或 `cleanup.stopped === true`**：上游 `stop` 在状态查询失败时仍可能以退出码 `0` 返回 `stopped: true, status: "unknown"`，`run`/`deploy` 的 `cleanup.stopped` 亦未验证是否进入 `shutdown`。每次 `stop`、`run`、`deploy` 后，**必须执行 `ls --json` 验证该实例的 `status` 严格等于 `"shutdown"`**（若为 `"shutting_down"`，短暂轮询 `ls --json` 直至 `"shutdown"`）。
-     - **异常兜底**：任何计费命令报错、超时或被中断（抛出异常时 JSON 不含 `data.cleanup` 且可能不含实例 ID），**立即执行 `ls --json`** 排查是否有已创建/仍在运行的实例，如有则执行 `stop <id> --json` 直至 `ls --json` 确认为 `"shutdown"`。
+     - **异常与宿主超时兜底**：任何计费命令报错、超时或被中断（抛出异常时 JSON 不含 `data.cleanup` 且可能不含实例 ID；尤其是宿主机/工具超时发出的 `SIGKILL` 无法被 wrapper 捕获，可能遗留后台 `run` 进程或仍在运行的实例），**重试前必须先执行 `ls --json`** 排查是否有已创建/仍在运行的实例，如有则执行 `stop <id> --json` 直至 `ls --json` 确认为 `"shutdown"`。
    - **保留复用 vs 释放销毁**：
      - **后续还会复用**该实例环境或数据盘：只执行 `stop <id>` 并通过 `ls --json` 确认 `"shutdown"` 即可（停止计费、保留磁盘；AutoDL 连续关机超 15 天会被平台回收）。
      - **数据已全部下载完毕，且确认之后不再打开该实例**：按以下四步**安全释放实例**：
-       1. 用 `queue ls --json` 核验下载任务的 `result.skipped` 为空数组 `[]`（`queue` 会跳过符号链接但仍报告 `completed`，且 `queue add --wait` 输出不含 `result.skipped`，`--checksum` 仅覆盖实际传输的文件；若 `result.skipped` 非空，必须先检查被跳过项）；
-       2. 对照远端目录列表（`files ls` 或 `exec <id> "find ..."`）逐项核验本地已下载文件存在且非空（注意：`queue add <id> /root/autodl-tmp/project/outputs ./outputs --download` 会保留基名并落盘到 `./outputs/outputs`；若想落盘到 `./outputs`，本地目标传 `.`）；
+       1. 用 `queue ls --json` 核验下载任务的 `result.skipped`（`queue` 会跳过符号链接但仍报告 `completed`，且 `queue add --wait` 输出不含 `result.skipped`，`--checksum` 仅覆盖实际传输的文件）：**全新非 `--sync` 下载应为 `[]`**；若使用 `--sync` 或续传，`result.skipped` 也会包含本地未变更文件，须逐项确认其中没有异常/符号链接被跳过；
+       2. 对照远端目录列表（`files ls` 或 `exec <id> "find ..."`）逐项核验本地已下载文件存在且非空（注意：`queue add <id> /root/autodl-tmp/project/outputs ./outputs --download` 会保留基名并落盘到 `./outputs/outputs`；若想落盘到 `./outputs`，本地目标传 `.`；若重复下载到已有同名文件，队列会以退出码 `1` 停在 `conflict` 状态，用 `queue resolve <jobId> overwrite|skip|keep-both [--all] --json` 处理）；
        3. 确认之后不再复用该实例（若用户本轮未事先明确授权「下载完就释放」，执行释放前须先向用户确认一次）；
        4. 先执行 `stop <id> --json` 并**等待 `ls --json` 确认 `status` 严格变为 `"shutdown"`**（代码层禁止 `rm --force`），随后再执行有条件释放：`rm <id> --confirm-downloaded --confirm-no-reuse --yes --json`。
 5. **安全传文件与开机约束**：

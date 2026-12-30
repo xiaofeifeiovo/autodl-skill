@@ -31,7 +31,7 @@ import {
   PolicyError,
   policyFilePath,
 } from "./lib/policy.mjs";
-import { spawnForwardedChild } from "./lib/runner.mjs";
+import { spawnForwardedChildDetailed } from "./lib/runner.mjs";
 
 const PKG = JSON.parse(readFileSync(join(SKILL_ROOT, "package.json"), "utf8"));
 
@@ -80,9 +80,9 @@ function printHelp() {
       "  auth clear [--json]              清除本地保存的 Token",
       "",
       "允许转发给 AutoDL-cli 的命令（推荐加 --json）：",
-      "  只读：account / whoami / ls / info / stock / gpus / regions / images / guard list / guard sweep / files ls / queue ls",
-      "  计费：create / start / run / deploy（均须显式附加 --confirm-billing，并自动补全/限制 TTL 与余额门槛）",
-      "  计算：stop / exec / push / guard ttl / guard idle / image save",
+      "  只读：account / whoami / ls / info / stock / gpus / regions / images / guard list / files ls / queue ls",
+      "  计费：create / start / run / deploy（均须显式附加 --confirm-billing，并自动补全/限制 TTL）",
+      "  运维：stop / exec / push / guard ttl / guard idle / guard sweep / image save",
       "  释放：rm / release（有条件放行：须先 stop 确认 shutdown，且显式传 --confirm-downloaded --confirm-no-reuse --yes，禁用 --force）",
       "  文件：files mkdir / files mv / queue add / queue resume / queue cancel / queue resolve",
       "",
@@ -433,13 +433,32 @@ async function main() {
     }
 
     const childEnv = buildChildEnv(process.env, { token, policy });
-    const exitCode = await spawnForwardedChild(
+    const runResult = await spawnForwardedChildDetailed(
       upstream.command,
       [...upstream.prefixArgs, ...decision.forwardArgs],
       { env: childEnv, stdio: "inherit" },
     );
 
-    process.exitCode = exitCode;
+    const isBillingCmd =
+      decision.commandKey === "create" ||
+      decision.commandKey === "start" ||
+      decision.commandKey === "run" ||
+      decision.commandKey === "deploy";
+
+    if (runResult.terminatedBySignal && isBillingCmd) {
+      const msg = `计费命令 \`${decision.commandKey}\` 被信号 ${runResult.terminatedBySignal} 终止，实例可能仍在运行计费。`;
+      const hint =
+        "请立即运行 `node \"<SKILL_ROOT>/scripts/autodl-safe.mjs\" ls --json` 检查是否有残留运行中实例，并执行 `stop <id> --json` 直至状态为 shutdown。";
+      if (decision.wantsJson) {
+        process.stdout.write(
+          `${JSON.stringify({ ok: false, error: { code: "INTERRUPTED", message: msg, hint } }, null, 2)}\n`,
+        );
+      } else {
+        process.stderr.write(`✖ ${msg}\n  ${hint}\n`);
+      }
+    }
+
+    process.exitCode = runResult.exitCode;
   } catch (err) {
     emitFailure(wantsJsonOnError, err);
   }

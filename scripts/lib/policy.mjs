@@ -4,12 +4,13 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   assertNoSymlinksUnderBase,
   realUserHome,
@@ -701,6 +702,20 @@ function isStrictAncestorPath(ancestorPath, descendantPath) {
 }
 
 /**
+ * Returns true if `candidateCanonical` is any dot-entry directly under `homeCanonical`
+ * (e.g., `~/.ssh`, `~/.zshenv`, `~/.config/...`, `~/.kaggle`, `~/.wandb`, `~/.cargo/...`).
+ */
+function isHomeDotEntry(candidateCanonical, homeCanonical) {
+  const candNorm = normalizeComparePath(candidateCanonical);
+  const homeNorm = normalizeComparePath(homeCanonical);
+  const prefix = homeNorm === sep ? sep : `${homeNorm}${sep}`;
+  if (!candNorm.startsWith(prefix)) return false;
+  const rest = candNorm.slice(prefix.length);
+  const firstSegment = rest.split(sep)[0];
+  return Boolean(firstSegment && firstSegment.startsWith("."));
+}
+
+/**
  * Resolve a local path to its canonical real path, following BOTH existing AND
  * dangling symlinks (up to 40 hops) so `./data -> ~/.ssh/newfile` cannot evade
  * sensitive directory checks.
@@ -798,15 +813,22 @@ function expandTildePath(rawPath, home) {
 }
 
 /**
- * Validate a local path for upload or download against sensitive directories,
- * symlink escapes, case-insensitive variants, inode aliases, SKILL_ROOT, and
- * (for downloads) current working directory containment.
+ * Validate a local path for upload or download against:
+ * - Any dot-entry directly under home (`~/.*`, covering all `~/.ssh`, `~/.config/*`,
+ *   shell rc/env files, `~/.kaggle`, `~/.wandb`, `~/.cargo`, `~/.cursor`, etc.)
+ * - All of `~/Library` (Keychains, LaunchAgents, Application Support, Messages, etc.)
+ * - System roots (`/etc`, `/System`, `/usr`, `/bin`, `/sbin`, `/Library`) and `SKILL_ROOT`
+ * - Existing/dangling symlinks, case-insensitive variants, and `(dev, ino)` aliases
+ * - For downloads: safe current working directory containment and non-file target
+ *
+ * Returns `targetRawResolved` (expanded & resolved absolute path, preserving symlink
+ * basename) so callers forward the EXACT path that was validated to upstream.
  */
 export function assertSafeLocalPath(
   rawPath,
   { direction, home = realUserHome(), cwd = process.cwd(), skillRoot = SKILL_ROOT } = {},
 ) {
-  if (!rawPath || typeof rawPath !== "string") return;
+  if (!rawPath || typeof rawPath !== "string") return rawPath;
 
   const expanded = expandTildePath(rawPath, home);
   const homeCanonical = resolveCanonicalPath(home);
@@ -815,42 +837,10 @@ export function assertSafeLocalPath(
   const targetCanonical = resolveCanonicalPath(targetRawResolved);
   const skillRootCanonical = resolveCanonicalPath(skillRoot);
 
-  const homeSensitiveEntries = [
-    [".ssh"],
-    [".aws"],
-    [".gnupg"],
-    [".kube"],
-    [".docker"],
-    [".npmrc"],
-    [".netrc"],
-    [".gitconfig"],
-    [".git-credentials"],
-    [".pypirc"],
-    [".azure"],
-    [".cache", "huggingface"],
-    [".huggingface"],
-    [".zsh_history"],
-    [".bash_history"],
-    [".zshrc"],
-    [".zprofile"],
-    [".bashrc"],
-    [".bash_profile"],
-    [".profile"],
-    [".config", "autodl-cli"],
-    [".config", "autodl-safe"],
-    [".config", "gh"],
-    [".config", "gcloud"],
-    [".gemini"],
-    [".codex"],
-    [".claude"],
-    [".claude.json"],
-    ["Library", "Keychains"],
-    ["Library", "LaunchAgents"],
-    ["Library", "Application Support"],
-  ];
-
   const sensitiveRoots = [
-    ...homeSensitiveEntries.map((parts) => join(homeCanonical, ...parts)),
+    join(homeCanonical, ".config"),
+    join(homeCanonical, ".ssh"),
+    join(homeCanonical, "Library"),
     skillRootCanonical,
     "/etc",
     "/private/etc",
@@ -873,6 +863,14 @@ export function assertSafeLocalPath(
 
   checkNotRootOrHome(targetCanonical, direction === "upload" ? "上传" : "下载到");
 
+  // Deny any dot-entry directly under home (`~/.*`).
+  if (isHomeDotEntry(targetCanonical, homeCanonical)) {
+    throw new PolicyError(
+      `安全护栏已拦截访问主目录隐藏路径：${targetCanonical}`,
+      "禁止将主目录下的隐藏文件/配置目录（~/.*）上传到远端实例或被远端下载覆盖。",
+    );
+  }
+
   // Collect device/inode identities for target and its ancestors to defeat hardlinks / case / firmlink aliases.
   const targetInfo = tryStatDevIno(targetCanonical);
   const targetAncestors = ancestorDevInos(targetCanonical);
@@ -891,7 +889,7 @@ export function assertSafeLocalPath(
     if (isSameOrInsidePath(targetCanonical, sensCanonical)) {
       throw new PolicyError(
         `安全护栏已拦截访问敏感路径：${targetCanonical}`,
-        "禁止将本机凭证、Shell 配置、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
+        "禁止将本机凭证、配置目录、~/Library、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
       );
     }
 
@@ -901,7 +899,7 @@ export function assertSafeLocalPath(
       if (targetAncestors.some((a) => a.dev === sensInfo.dev && a.ino === sensInfo.ino)) {
         throw new PolicyError(
           `安全护栏已拦截访问敏感路径（inode 匹配）：${targetCanonical}`,
-          "禁止将本机凭证、Shell 配置、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
+          "禁止将本机凭证、配置目录、~/Library、系统目录或 Skill 目录上传到远端实例或被远端下载覆盖。",
         );
       }
     }
@@ -927,14 +925,28 @@ export function assertSafeLocalPath(
   // 4. Downloads MUST stay inside a safe current working directory and cannot target an existing file.
   if (direction === "download") {
     checkNotRootOrHome(cwdCanonical, "在危险工作目录下下载到");
+    if (isHomeDotEntry(cwdCanonical, homeCanonical)) {
+      throw new PolicyError(
+        `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于主目录隐藏路径（~/.*）内。`,
+        "请先切换到独立的项目工作目录后再执行下载。",
+      );
+    }
+    const cwdAncestors = ancestorDevInos(cwdCanonical);
     for (const sensitive of sensitiveRoots) {
       const sensCanonical = resolveCanonicalPath(sensitive);
-      if (
-        isSameOrInsidePath(cwdCanonical, sensCanonical) ||
-        isStrictAncestorPath(cwdCanonical, sensCanonical)
-      ) {
+      // Note: do NOT reject a cwd merely because it is an ancestor of SKILL_ROOT
+      // (e.g., ~/Desktop/codeworkspace downloading to ./projA/outputs). Target check #3
+      // already blocks downloading to `.` or any ancestor/child of SKILL_ROOT itself.
+      if (isSameOrInsidePath(cwdCanonical, sensCanonical)) {
         throw new PolicyError(
-          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于或包含敏感路径/Skill 目录。`,
+          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于敏感路径或 Skill 目录内。`,
+          "请先切换到独立的项目工作目录后再执行下载。",
+        );
+      }
+      const sensInfo = tryStatDevIno(sensCanonical);
+      if (sensInfo && cwdAncestors.some((a) => a.dev === sensInfo.dev && a.ino === sensInfo.ino)) {
+        throw new PolicyError(
+          `安全护栏已拦截下载：当前工作目录 ${cwdCanonical} 位于敏感路径或 Skill 目录内（inode 匹配）。`,
           "请先切换到独立的项目工作目录后再执行下载。",
         );
       }
@@ -952,6 +964,158 @@ export function assertSafeLocalPath(
         `安全护栏已拦截下载目标 ${targetCanonical}：目标已存在且不是目录。`,
         "请指定一个新的或已存在的输出目录（如 ./outputs）。",
       );
+    }
+  }
+
+  return targetRawResolved;
+}
+
+const QUEUE_JOB_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const QUEUE_NAMESPACE_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+
+/**
+ * Re-validate persisted transfer queue job paths before allowing `queue resume`
+ * or `queue resolve`, blocking post-enqueue symlink swaps and unchecked TUI/foreign jobs.
+ */
+export function validatePersistedQueueJob(
+  jobId,
+  { home = realUserHome(), cwd = process.cwd(), skillRoot = SKILL_ROOT } = {},
+) {
+  if (typeof jobId !== "string" || !QUEUE_JOB_ID_PATTERN.test(jobId)) {
+    throw new PolicyError(`传输任务 ID "${jobId}" 格式无效（须为 UUID）`, undefined, {
+      code: "USAGE",
+      exitCode: EXIT_CODE.USAGE,
+    });
+  }
+
+  const transfersRoot = join(upstreamConfigDir(home), "transfers");
+  try {
+    assertNoSymlinksUnderBase(transfersRoot, home, { expectTargetFile: false });
+  } catch (err) {
+    throw new PolicyError(
+      `安全护栏已拦截：传输队列目录路径异常（${err.message}）。`,
+      "请检查 ~/.config/autodl-cli/transfers 目录状态。",
+    );
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(transfersRoot, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      throw new PolicyError(
+        `安全护栏已拦截：未在本地传输队列中找到任务 ${jobId} 的记录，无法校验其路径安全性。`,
+        "请先运行 `queue ls --json` 确认任务 ID 是否存在。",
+        { code: "NOT_FOUND", exitCode: EXIT_CODE.NOT_FOUND },
+      );
+    }
+    throw new PolicyError(`无法读取传输队列目录：${err.message}`);
+  }
+
+  const matched = [];
+  for (const entry of entries) {
+    if (entry.name === "partials" || !QUEUE_NAMESPACE_PATTERN.test(entry.name)) continue;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+
+    const recordPath = join(transfersRoot, entry.name, `${jobId}.json`);
+    let lst;
+    try {
+      lst = lstatSync(recordPath);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw new PolicyError(`无法检查传输记录 ${recordPath}：${err.message}`);
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new PolicyError(
+        `安全护栏已拦截：传输记录 ${recordPath} 是符号链接或非普通文件。`,
+        "请检查 ~/.config/autodl-cli/transfers 目录。",
+      );
+    }
+
+    let rawText;
+    let fd;
+    try {
+      fd = openSync(recordPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const fdSt = fstatSync(fd);
+      if (!fdSt.isFile()) {
+        throw new PolicyError(`安全护栏已拦截：传输记录 ${recordPath} 不是普通文件。`);
+      }
+      if (process.platform !== "win32" && (fdSt.mode & 0o022) !== 0) {
+        throw new PolicyError(
+          `安全护栏已拦截：传输记录 ${recordPath} 权限过宽（${(fdSt.mode & 0o777).toString(8)}）。`,
+          "请运行 chmod 600 收紧权限后重试。",
+        );
+      }
+      rawText = readFileSync(fd, "utf8");
+    } catch (err) {
+      if (err instanceof PolicyError) throw err;
+      throw new PolicyError(`无法读取传输记录 ${recordPath}：${err.message}`);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw new PolicyError(`传输记录 ${recordPath} JSON 损坏：${err.message}`);
+    }
+    matched.push({ recordPath, parsed });
+  }
+
+  if (matched.length === 0) {
+    throw new PolicyError(
+      `安全护栏已拦截：未在本地传输队列中找到任务 ${jobId} 的记录，无法校验其路径安全性。`,
+      "请先运行 `queue ls --json` 确认任务 ID 是否存在。",
+      { code: "NOT_FOUND", exitCode: EXIT_CODE.NOT_FOUND },
+    );
+  }
+
+  for (const { recordPath, parsed } of matched) {
+    const req = parsed?.request;
+    if (
+      !req ||
+      typeof req !== "object" ||
+      parsed.id !== jobId ||
+      req.id !== jobId ||
+      (req.direction !== "upload" && req.direction !== "download") ||
+      !Array.isArray(req.sources) ||
+      req.sources.length === 0 ||
+      !req.sources.every((s) => typeof s === "string" && s.length > 0) ||
+      typeof req.destination !== "string" ||
+      req.destination.length === 0
+    ) {
+      throw new PolicyError(
+        `安全护栏已拦截：传输记录 ${recordPath} 结构无效，拒绝恢复。`,
+        "请取消该异常任务并重新创建。",
+      );
+    }
+
+    if (req.direction === "upload") {
+      for (const src of req.sources) {
+        if (!isAbsolute(src)) {
+          throw new PolicyError(
+            `安全护栏已拦截：持久化上传任务包含非绝对路径 "${src}"，拒绝恢复。`,
+            "请取消该任务并重新通过 `queue add` 创建。",
+          );
+        }
+        assertSafeLocalPath(src, { direction: "upload", home, cwd, skillRoot });
+      }
+    } else {
+      if (!isAbsolute(req.destination)) {
+        throw new PolicyError(
+          `安全护栏已拦截：持久化下载任务包含非绝对路径 "${req.destination}"，拒绝恢复。`,
+          "请取消该任务并重新通过 `queue add --download` 创建。",
+        );
+      }
+      assertSafeLocalPath(req.destination, { direction: "download", home, cwd, skillRoot });
     }
   }
 }
@@ -1557,21 +1721,26 @@ export function evaluatePolicy(
     }
   }
 
-  // 9. Local path safety checks on uploads and downloads.
+  // 9. Local path safety checks on uploads, downloads, and persisted queue resumes.
+  // Always replace the forwarded path with the exact checked absolute path (`targetRawResolved`)
+  // so tilde expansion (`~/...`) never causes a wrapper-vs-upstream resolution mismatch (H-1).
   const pathCtx = { home, cwd, skillRoot };
   if (commandKey === "push") {
-    assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
+    positionals[1] = assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
   }
   if (commandKey === "run" && subParsed.has("--sync")) {
-    assertSafeLocalPath(subParsed.get("--sync"), { ...pathCtx, direction: "upload" });
+    subParsed.set("--sync", assertSafeLocalPath(subParsed.get("--sync"), { ...pathCtx, direction: "upload" }));
   }
   if (commandKey === "queue add") {
     const isDownload = subParsed.get("--download") === true;
     if (isDownload) {
-      assertSafeLocalPath(positionals[2], { ...pathCtx, direction: "download" });
+      positionals[2] = assertSafeLocalPath(positionals[2], { ...pathCtx, direction: "download" });
     } else {
-      assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
+      positionals[1] = assertSafeLocalPath(positionals[1], { ...pathCtx, direction: "upload" });
     }
+  }
+  if (commandKey === "queue resume" || commandKey === "queue resolve") {
+    validatePersistedQueueJob(positionals[0], pathCtx);
   }
 
   // 10. Canonical argument reconstruction (NEVER forward raw argv).

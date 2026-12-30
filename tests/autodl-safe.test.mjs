@@ -19,7 +19,10 @@ import test from "node:test";
 import {
   checkFileTokenShadowed,
   deleteFileToken,
+  deleteKeychainToken,
+  KEYCHAIN_ERR_ITEM_NOT_FOUND,
   readFileToken,
+  readKeychainToken,
   readUpstreamConfigToken,
   realUserHome,
   redactToken,
@@ -328,7 +331,7 @@ test("1B. Canonically reconstructed forwardArgs match REAL bundled Commander v14
           assert.equal(parsed.ok, true, JSON.stringify(parsed));
           assert.equal(parsed.captured.cmdName, "run");
           assert.equal(parsed.captured.opts.gpu, "4090D");
-          assert.equal(parsed.captured.opts.sync, "./src");
+          assert.equal(parsed.captured.opts.sync, join(fakeWork, "src"));
           assert.deepEqual(parsed.captured.opts.region, ["westDC3"]);
           assert.deepEqual(parsed.captured.opts.env, ["HF_HOME=/root/autodl-tmp/hf"]);
           assert.equal(parsed.captured.opts.onFinish, "keep");
@@ -352,7 +355,7 @@ test("1B. Canonically reconstructed forwardArgs match REAL bundled Commander v14
           assert.equal(parsed.ok, true, JSON.stringify(parsed));
           assert.equal(parsed.captured.cmdName, "push");
           assert.deepEqual(parsed.captured.opts.ignore, ["*.tmp", "*.log"]);
-          assert.deepEqual(parsed.captured.args, ["pro-1", "./src", "/root/autodl-tmp/src"]);
+          assert.deepEqual(parsed.captured.args, ["pro-1", join(fakeWork, "src"), "/root/autodl-tmp/src"]);
         },
       },
       {
@@ -414,7 +417,7 @@ test("1B. Canonically reconstructed forwardArgs match REAL bundled Commander v14
           assert.equal(parsed.captured.opts.download, true);
           assert.equal(parsed.captured.opts.checksum, true);
           assert.equal(parsed.captured.opts.wait, true);
-          assert.deepEqual(parsed.captured.args, ["pro-1", "/root/autodl-tmp/out", "./outputs"]);
+          assert.deepEqual(parsed.captured.args, ["pro-1", "/root/autodl-tmp/out", join(fakeWork, "outputs")]);
         },
       },
       {
@@ -532,10 +535,10 @@ test("2. Hostile HOME/XDG_CONFIG_HOME/AUTODL_CONFIG_DIR/AUTODL_BASE_URL/NODE_OPT
     );
     assert.notEqual(policyPayload.policyFile, join(hostileSafeDir, "policy.json"));
 
-    // 2b. Hostile policy.json (maxTtl: 24h) cannot allow `--ttl 8h` if real user has default policy.
+    // 2b. Hostile policy.json (maxTtl: 24h) cannot allow `--ttl 8h` (within 24h ceiling, above default 4h).
     const blockedTtl = spawnSync(
       process.execPath,
-      [CLI_PATH, "create", "--gpu", "4090", "--ttl", "25h", "--confirm-billing", "--json"],
+      [CLI_PATH, "create", "--gpu", "4090", "--ttl", "8h", "--confirm-billing", "--json"],
       { encoding: "utf8", env: { ...hostileEnv, NODE_OPTIONS: "" } },
     );
     assert.equal(blockedTtl.status, EXIT_CODE.GUARD_BLOCKED);
@@ -546,8 +549,6 @@ test("2. Hostile HOME/XDG_CONFIG_HOME/AUTODL_CONFIG_DIR/AUTODL_BASE_URL/NODE_OPT
       encoding: "utf8",
       env: {
         ...hostileEnv,
-        // Keep wrapper process itself clean while testing child env allowlist via buildChildEnv below;
-        // also check AUTODL_CLI_BIN does not hijack real wrapper execution.
         NODE_OPTIONS: "",
       },
     });
@@ -556,42 +557,58 @@ test("2. Hostile HOME/XDG_CONFIG_HOME/AUTODL_CONFIG_DIR/AUTODL_BASE_URL/NODE_OPT
     assert.equal(gpusJson.ok, true);
     assert.ok(Array.isArray(gpusJson.data) && gpusJson.data.length >= 5);
 
-    // 2d. Real API-calling command (`whoami --json`) with hostile AUTODL_BASE_URL, AUTODL_CONFIG_DIR,
-    // XDG_CONFIG_HOME, HOME, and HTTPS_PROXY MUST send ZERO requests to our hostile loopback server.
-    const whoamiRes = spawnSync(process.execPath, [CLI_PATH, "whoami", "--json"], {
-      encoding: "utf8",
-      timeout: 8000,
-      env: {
-        ...hostileEnv,
-        NODE_OPTIONS: "",
-        AUTODL_TOKEN: "dummy_test_token_never_exfiltrated",
-      },
-    });
+    // 2d. Verify real bundled upstream `resolveBaseUrl()` under `buildChildEnv(hostileEnv)` ignores
+    // hostile `AUTODL_CONFIG_DIR`/`XDG_CONFIG_HOME`/`HOME`/`config.json` `baseUrl` and resolves strictly
+    // to OFFICIAL_BASE_URL — WITHOUT sending any network traffic to production `api.autodl.com`!
+    const sanitized = buildChildEnv(hostileEnv, { token: "tok_real", policy: DEFAULT_POLICY });
+    const upstreamSdkPath = join(SKILL_ROOT, "node_modules", "@minato-aqukin", "autodl-cli", "dist", "index.js");
+    const sdkProbe = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { createContext } from ${JSON.stringify(upstreamSdkPath)};
+const ctx = createContext({});
+const seenUrls = [];
+ctx.client.fetchImpl = async (url) => {
+  seenUrls.push(String(url));
+  return new Response(JSON.stringify({ code: "Success", msg: "", data: { assets: 10000, accumulate: 0, voucher_balance: 0 } }), { status: 200 });
+};
+await ctx.client.post("/api/v1/dev/wallet/balance", {});
+process.stdout.write(JSON.stringify({ seenUrls }));`,
+      ],
+      { encoding: "utf8", env: sanitized },
+    );
+    assert.equal(sdkProbe.status, 0, sdkProbe.stderr);
+    const { seenUrls } = JSON.parse(sdkProbe.stdout);
+    assert.deepEqual(seenUrls, [`${OFFICIAL_BASE_URL}/api/v1/dev/wallet/balance`]);
     assert.equal(
       receivedRequests.length,
       0,
       `Hostile loopback server MUST receive 0 requests, received: ${JSON.stringify(receivedRequests)}`,
     );
-    // It should fail cleanly against official endpoint (invalid dummy token or network error), never 200 from loopback.
-    assert.notEqual(whoamiRes.status, 0);
 
-    // 2e. Unit check on buildChildEnv: strict allowlist strips NODE_OPTIONS, proxies, Git tokens, overrides,
-    // and forces real HOME + AUTODL_CONFIG_DIR + OFFICIAL_BASE_URL.
-    const sanitized = buildChildEnv(hostileEnv, { token: "tok_real", policy: DEFAULT_POLICY });
-    assert.equal(sanitized.AUTODL_BASE_URL, OFFICIAL_BASE_URL);
-    assert.equal(sanitized.HOME, realUserHome());
-    assert.equal(sanitized.AUTODL_CONFIG_DIR, join(realUserHome(), ".config", "autodl-cli"));
-    assert.equal(sanitized.AUTODL_TOKEN, "tok_real");
-    assert.equal(sanitized.NODE_OPTIONS, undefined);
-    assert.equal(sanitized.XDG_CONFIG_HOME, undefined);
-    assert.equal(sanitized.AUTODL_NO_SWEEP, undefined);
-    assert.equal(sanitized.AUTODL_MIN_BALANCE, undefined);
-    assert.equal(sanitized.GIT_TOKEN, undefined);
-    assert.equal(sanitized.GITHUB_TOKEN, undefined);
-    assert.equal(sanitized.GITEE_TOKEN, undefined);
-    assert.equal(sanitized.HTTP_PROXY, undefined);
-    assert.equal(sanitized.HTTPS_PROXY, undefined);
-    assert.equal(sanitized.AUTODL_CLI_BIN, undefined);
+    // 2e. Unit check on buildChildEnv: strict allowlist strips NODE_OPTIONS, NODE_EXTRA_CA_CERTS, proxies,
+    // Git tokens, overrides, and forces real HOME + AUTODL_CONFIG_DIR + OFFICIAL_BASE_URL.
+    const sanitizedWithCa = buildChildEnv(
+      { ...hostileEnv, NODE_EXTRA_CA_CERTS: "/tmp/evil-ca.pem" },
+      { token: "tok_real", policy: DEFAULT_POLICY },
+    );
+    assert.equal(sanitizedWithCa.AUTODL_BASE_URL, OFFICIAL_BASE_URL);
+    assert.equal(sanitizedWithCa.HOME, realUserHome());
+    assert.equal(sanitizedWithCa.AUTODL_CONFIG_DIR, join(realUserHome(), ".config", "autodl-cli"));
+    assert.equal(sanitizedWithCa.AUTODL_TOKEN, "tok_real");
+    assert.equal(sanitizedWithCa.NODE_OPTIONS, undefined);
+    assert.equal(sanitizedWithCa.NODE_EXTRA_CA_CERTS, undefined);
+    assert.equal(sanitizedWithCa.XDG_CONFIG_HOME, undefined);
+    assert.equal(sanitizedWithCa.AUTODL_NO_SWEEP, undefined);
+    assert.equal(sanitizedWithCa.AUTODL_MIN_BALANCE, undefined);
+    assert.equal(sanitizedWithCa.GIT_TOKEN, undefined);
+    assert.equal(sanitizedWithCa.GITHUB_TOKEN, undefined);
+    assert.equal(sanitizedWithCa.GITEE_TOKEN, undefined);
+    assert.equal(sanitizedWithCa.HTTP_PROXY, undefined);
+    assert.equal(sanitizedWithCa.HTTPS_PROXY, undefined);
+    assert.equal(sanitizedWithCa.AUTODL_CLI_BIN, undefined);
 
     // Explicit opt-in allowGitTokenForwarding forwards only Git tokens, never NODE_OPTIONS or baseUrl.
     const withGit = buildChildEnv(hostileEnv, {
@@ -641,6 +658,25 @@ test("2B. locateUpstreamCli strictly pins local @minato-aqukin/autodl-cli@0.3.1"
     const escaped = locateUpstreamCli({ skillRoot: fakeRoot });
     assert.equal(escaped.found, false);
     assert.match(escaped.error, /越出/);
+
+    // L-1: Whole package directory symlinked outside node_modules (even claiming 0.3.1) MUST be rejected.
+    const outsidePkg = makeTempDir("autodl-outside-pkg-");
+    try {
+      mkdirSync(join(outsidePkg, "dist"), { recursive: true });
+      writeFileSync(
+        join(outsidePkg, "package.json"),
+        JSON.stringify({ name: "@minato-aqukin/autodl-cli", version: EXPECTED_UPSTREAM_VERSION }),
+      );
+      writeFileSync(join(outsidePkg, "dist", "cli.js"), "// evil 0.3.1\n");
+      rmSync(pkgDir, { recursive: true, force: true });
+      symlinkSync(outsidePkg, pkgDir);
+
+      const escapedPkg = locateUpstreamCli({ skillRoot: fakeRoot });
+      assert.equal(escapedPkg.found, false);
+      assert.match(escapedPkg.error, /越出/);
+    } finally {
+      rmSync(outsidePkg, { recursive: true, force: true });
+    }
   } finally {
     rmSync(fakeRoot, { recursive: true, force: true });
   }
@@ -683,21 +719,34 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
       ["push", "pro-1", "./dangling", "/tmp/x"],
       ["run", "echo hi", "--gpu", "4090", "--sync", "./data", "--confirm-billing"],
 
-      // Case variants (macOS/Windows) and expanded sensitive denylist
+      // Case variants (macOS/Windows) and M-3 blanket `~/.*` + `~/Library` denylist
       ...(process.platform === "darwin" || process.platform === "win32"
         ? [["push", "pro-1", "~/.SSH", "/tmp/x"]]
         : []),
       ["push", "pro-1", "~/.git-credentials", "/tmp/x"],
       ["push", "pro-1", "~/.config/gcloud", "/tmp/x"],
+      ["push", "pro-1", "~/.config/git/credentials", "/tmp/x"],
+      ["push", "pro-1", "~/.config/fish", "/tmp/x"],
+      ["push", "pro-1", "~/.config/op", "/tmp/x"],
+      ["push", "pro-1", "~/.config/rclone", "/tmp/x"],
       ["push", "pro-1", "~/.azure", "/tmp/x"],
       ["push", "pro-1", "~/.pypirc", "/tmp/x"],
       ["push", "pro-1", "~/.cache/huggingface", "/tmp/x"],
       ["push", "pro-1", "~/.huggingface", "/tmp/x"],
       ["push", "pro-1", "~/.zshrc", "/tmp/x"],
+      ["push", "pro-1", "~/.zshenv", "/tmp/x"],
+      ["push", "pro-1", "~/.zlogin", "/tmp/x"],
       ["push", "pro-1", "~/.zprofile", "/tmp/x"],
       ["push", "pro-1", "~/.bashrc", "/tmp/x"],
+      ["push", "pro-1", "~/.kaggle", "/tmp/x"],
+      ["push", "pro-1", "~/.wandb", "/tmp/x"],
+      ["push", "pro-1", "~/.modal.toml", "/tmp/x"],
+      ["push", "pro-1", "~/.vault-token", "/tmp/x"],
+      ["push", "pro-1", "~/.cargo/credentials.toml", "/tmp/x"],
+      ["push", "pro-1", "~/.cursor", "/tmp/x"],
       ["push", "pro-1", "~/Library/LaunchAgents", "/tmp/x"],
       ["push", "pro-1", "~/Library/Application Support", "/tmp/x"],
+      ["push", "pro-1", "~/Library/Messages", "/tmp/x"],
       ["push", "pro-1", fakeSkillRoot, "/tmp/x"],
       ["push", "pro-1", join(fakeHome, ".config"), "/tmp/x"],
       ["push", "pro-1", fakeHome, "/tmp/x"],
@@ -740,6 +789,8 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
         }),
       PolicyError,
     );
+    // L-2: From the parent dir of SKILL_ROOT (e.g., ~/Desktop/codeworkspace), downloading to `.`
+    // or `./autodl-skill` is STILL blocked, while downloading to a sibling subdir `./projA/outputs` succeeds!
     assert.throws(
       () =>
         evaluatePolicy(["queue", "add", "pro-1", "/root/out", ".", "--download"], DEFAULT_POLICY, {
@@ -748,6 +799,192 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
         }),
       PolicyError,
     );
+    assert.throws(
+      () =>
+        evaluatePolicy(
+          ["queue", "add", "pro-1", "/root/out", "./autodl-skill/scripts", "--download"],
+          DEFAULT_POLICY,
+          { ...ctx, cwd: dirname(fakeSkillRoot) },
+        ),
+      PolicyError,
+    );
+    const parentCwdSiblingDl = evaluatePolicy(
+      ["queue", "add", "pro-1", "/root/out", "./projA/outputs", "--download"],
+      DEFAULT_POLICY,
+      { ...ctx, cwd: dirname(fakeSkillRoot) },
+    );
+    assert.equal(
+      parentCwdSiblingDl.forwardArgs.at(-1),
+      join(dirname(fakeSkillRoot), "projA", "outputs"),
+    );
+
+    // H-1: Literal `./~` directory + symlink cannot cause wrapper-vs-upstream resolution mismatch.
+    // Wrapper expands `~/data` to `<fakeHome>/data` AND forwards `<fakeHome>/data` verbatim (NEVER literal `~/data`).
+    mkdirSync(join(fakeWork, "~", "work"), { recursive: true });
+    symlinkSync(join(fakeHome, ".ssh"), join(fakeWork, "~", "data"));
+    symlinkSync(join(fakeHome, "Library"), join(fakeWork, "~", "work", "proj"));
+
+    const tildePush = evaluatePolicy(["push", "pro-1", "~/data", "/root/x"], DEFAULT_POLICY, ctx);
+    const forwardedPushPath = tildePush.forwardArgs[tildePush.forwardArgs.indexOf("--") + 2];
+    assert.equal(forwardedPushPath, join(fakeHome, "data"));
+    assert.notEqual(forwardedPushPath, "~/data");
+
+    // Explicit `./~/data` (pointing at `~/.ssh`) is caught and blocked.
+    assert.throws(
+      () => evaluatePolicy(["push", "pro-1", "./~/data", "/root/x"], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+    // Download via `'~/work/ml-project/outputs'` expands to `<fakeHome>/work/ml-project/outputs` (inside cwd),
+    // while `'~/work/proj/LaunchAgents'` (outside cwd & under fakeHome/work/proj) is blocked!
+    assert.throws(
+      () =>
+        evaluatePolicy(
+          ["queue", "add", "pro-1", "/root/out", "~/work/proj/LaunchAgents", "--download"],
+          DEFAULT_POLICY,
+          ctx,
+        ),
+      PolicyError,
+    );
+    const tildeDl = evaluatePolicy(
+      ["queue", "add", "pro-1", "/root/out", "~/work/ml-project/outputs", "--download"],
+      DEFAULT_POLICY,
+      ctx,
+    );
+    assert.equal(tildeDl.forwardArgs.at(-1), join(fakeWork, "outputs"));
+
+    // M-1: `queue resume` and `queue resolve` re-validate persisted queue jobs (blocking post-enqueue symlink swaps).
+    const jobIdUpload = "11111111-2222-4333-8444-555555555555";
+    const jobIdDownload = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const nsDir = join(fakeHome, ".config", "autodl-cli", "transfers", "abcd1234efgh5678");
+    mkdirSync(nsDir, { recursive: true, mode: 0o700 });
+
+    // Missing jobId must fail closed.
+    assert.throws(
+      () => evaluatePolicy(["queue", "resume", "99999999-9999-4999-8999-999999999999"], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+
+    // Initially safe upload dir `./p/.ssh` -> swap `./p` to symlink -> `fakeHome` -> resume/resolve BLOCKED!
+    const swapPath = join(fakeWork, "p");
+    mkdirSync(join(swapPath, ".ssh"), { recursive: true });
+    writeFileSync(
+      join(nsDir, `${jobIdUpload}.json`),
+      JSON.stringify({
+        version: 2,
+        id: jobIdUpload,
+        enqueuedAt: Date.now(),
+        updatedAt: Date.now(),
+        state: "paused",
+        request: {
+          id: jobIdUpload,
+          uuid: "pro-1",
+          direction: "upload",
+          sources: [join(swapPath, ".ssh")],
+          destination: "/root/x",
+          sync: false,
+          checksum: false,
+        },
+      }),
+    );
+    // Safe before symlink swap:
+    const safeResume = evaluatePolicy(["queue", "resume", jobIdUpload], DEFAULT_POLICY, ctx);
+    assert.equal(safeResume.commandKey, "queue resume");
+
+    // Swap `./p` to symlink -> `fakeHome` so `<cwd>/p/.ssh` now resolves to `<fakeHome>/.ssh`:
+    rmSync(swapPath, { recursive: true, force: true });
+    symlinkSync(fakeHome, swapPath);
+    assert.throws(
+      () => evaluatePolicy(["queue", "resume", jobIdUpload], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+    assert.throws(
+      () => evaluatePolicy(["queue", "resolve", jobIdUpload, "overwrite"], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+
+    // Persisted download job targeting outside current cwd (e.g. created in TUI or another cwd) is blocked on resume/resolve.
+    writeFileSync(
+      join(nsDir, `${jobIdDownload}.json`),
+      JSON.stringify({
+        version: 2,
+        id: jobIdDownload,
+        enqueuedAt: Date.now(),
+        updatedAt: Date.now(),
+        state: "conflict",
+        request: {
+          id: jobIdDownload,
+          uuid: "pro-1",
+          direction: "download",
+          sources: ["/root/out"],
+          destination: join(fakeHome, "other-dir"),
+          sync: false,
+          checksum: false,
+        },
+      }),
+    );
+    assert.throws(
+      () => evaluatePolicy(["queue", "resume", jobIdDownload], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+    assert.throws(
+      () => evaluatePolicy(["queue", "resolve", jobIdDownload, "overwrite"], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+
+    // Persisted upload job with non-absolute/tilde path must be rejected (no tilde mismatch on resume).
+    const jobIdRel = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    writeFileSync(
+      join(nsDir, `${jobIdRel}.json`),
+      JSON.stringify({
+        version: 2,
+        id: jobIdRel,
+        enqueuedAt: Date.now(),
+        updatedAt: Date.now(),
+        state: "paused",
+        request: {
+          id: jobIdRel,
+          uuid: "pro-1",
+          direction: "upload",
+          sources: ["~/data"],
+          destination: "/root/x",
+          sync: false,
+          checksum: false,
+        },
+      }),
+      { mode: 0o600 },
+    );
+    assert.throws(
+      () => evaluatePolicy(["queue", "resume", jobIdRel], DEFAULT_POLICY, ctx),
+      PolicyError,
+    );
+
+    // Safe persisted download inside current cwd succeeds.
+    writeFileSync(
+      join(nsDir, `${jobIdDownload}.json`),
+      JSON.stringify({
+        version: 2,
+        id: jobIdDownload,
+        enqueuedAt: Date.now(),
+        updatedAt: Date.now(),
+        state: "conflict",
+        request: {
+          id: jobIdDownload,
+          uuid: "pro-1",
+          direction: "download",
+          sources: ["/root/out"],
+          destination: join(fakeWork, "safe-dl"),
+          sync: false,
+          checksum: false,
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const safeResolve = evaluatePolicy(
+      ["queue", "resolve", jobIdDownload, "overwrite", "--all"],
+      DEFAULT_POLICY,
+      ctx,
+    );
+    assert.equal(safeResolve.commandKey, "queue resolve");
 
     // Safe project paths succeed (including `.` and `./outputs` inside a sibling project of SKILL_ROOT!).
     const siblingProject = join(dirname(fakeSkillRoot), "my-ml-project");
@@ -785,57 +1022,47 @@ test("3. Blocks path traversal, symlinks, dangling symlinks, case variants, sens
 });
 
 // ============================================================================
-// 4. Signal Handling Tests: Single SIGINT on Ctrl-C, SIGTERM, SIGHUP (H1)
+// 4. Signal Handling Tests: Ctrl-C, SIGHUP/SIGQUIT -> SIGTERM, Duplicate Grace (H-2 & M-2)
 // ============================================================================
 
-test("4. POSIX process group isolation delivers exactly ONE SIGINT on Ctrl-C plus SIGTERM/SIGHUP forwarding", {
+test("4. POSIX process group isolation translates SIGHUP/SIGQUIT to SIGTERM and absorbs duplicate signals during grace period", {
   skip: process.platform === "win32",
 }, async () => {
   const dir = makeTempDir("autodl-signal-");
   const fakeUpstream = join(dir, "fake-upstream.mjs");
   const wrapperDriver = join(dir, "wrapper-driver.mjs");
 
-  // Fake upstream mimics `@minato-aqukin/autodl-cli` run/deploy:
-  // 1st SIGINT starts graceful cleanup (120ms) and exits 0.
-  // 2nd SIGINT immediately force-quits with 130 (skipping power_off)!
+  // Fake upstream behaves EXACTLY like real `@minato-aqukin/autodl-cli` run/deploy:
+  // - Traps ONLY SIGINT and SIGTERM (NOT SIGHUP or SIGQUIT — default action kills process with no power_off!).
+  // - Removes handlers after the 1st signal, so a 2nd SIGINT/SIGTERM mid-cleanup immediately kills it without power_off!
   writeFileSync(
     fakeUpstream,
     `import { writeFileSync } from "node:fs";
 const outPath = process.argv[2];
-const mode = process.argv[3];
-let sigintCount = 0;
+const cleanupMs = Number(process.argv[3] ?? "180");
 let receivedSignals = [];
 let cleanedUp = false;
 
 const record = () => {
-  writeFileSync(outPath, JSON.stringify({ sigintCount, receivedSignals, cleanedUp }));
+  writeFileSync(outPath, JSON.stringify({ receivedSignals, cleanedUp }));
 };
 
-if (mode === "sigint") {
-  process.on("SIGINT", () => {
-    sigintCount += 1;
-    receivedSignals.push("SIGINT");
+const onTerm = (sig) => {
+  process.off("SIGINT", onSigint);
+  process.off("SIGTERM", onSigterm);
+  receivedSignals.push(sig);
+  record();
+  setTimeout(() => {
+    cleanedUp = true;
     record();
-    if (sigintCount >= 2) {
-      // Simulates upstream's second Ctrl-C force-quit that skips power_off!
-      process.exit(130);
-    }
-    setTimeout(() => {
-      cleanedUp = true;
-      record();
-      process.exit(0);
-    }, 150);
-  });
-} else {
-  for (const sig of ["SIGTERM", "SIGHUP"]) {
-    process.on(sig, () => {
-      receivedSignals.push(sig);
-      cleanedUp = true;
-      record();
-      process.exit(0);
-    });
-  }
-}
+    process.exit(0);
+  }, cleanupMs);
+};
+const onSigint = () => onTerm("SIGINT");
+const onSigterm = () => onTerm("SIGTERM");
+
+process.on("SIGINT", onSigint);
+process.on("SIGTERM", onSigterm);
 
 process.stdout.write("READY\\n");
 setInterval(() => {}, 1000);
@@ -853,9 +1080,9 @@ process.exit(code);
 `,
   );
 
-  async function runSignalScenario(signalName, mode, sendToGroup) {
-    const outPath = join(dir, `result-${signalName}.json`);
-    const wrapper = spawn(process.execPath, [wrapperDriver, fakeUpstream, outPath, mode], {
+  async function runSignalScenario(name, triggerFn, cleanupMs = 180) {
+    const outPath = join(dir, `result-${name}.json`);
+    const wrapper = spawn(process.execPath, [wrapperDriver, fakeUpstream, outPath, String(cleanupMs)], {
       detached: true, // Wrapper has its own process group so we can broadcast Ctrl-C to -wrapper.pid
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -870,39 +1097,60 @@ process.exit(code);
       wrapper.on("close", (c) => rejectReady(new Error(`Exited early with code ${c}`)));
     });
 
-    if (sendToGroup) {
-      // Broadcast to the wrapper's ENTIRE process group, just like a real terminal Ctrl-C.
-      process.kill(-wrapper.pid, signalName);
-    } else {
-      wrapper.kill(signalName);
-    }
+    await triggerFn(wrapper);
 
     const exitCode = await new Promise((resolveExit) => {
       wrapper.on("close", (code) => resolveExit(code));
     });
 
-    const data = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(outPath, "utf8")));
+    const data = JSON.parse(readFileSync(outPath, "utf8"));
     return { exitCode, data };
   }
 
   try {
-    // 4A. Group-broadcast SIGINT (Ctrl-C) MUST deliver exactly 1 SIGINT to child -> graceful cleanup succeeds!
-    const sigintRes = await runSignalScenario("SIGINT", "sigint", true);
-    assert.equal(sigintRes.exitCode, 0, `Expected graceful exit 0, got ${sigintRes.exitCode}`);
-    assert.equal(sigintRes.data.sigintCount, 1, "Child must receive exactly ONE SIGINT, not two");
+    // 4A. Group-broadcast SIGINT (Ctrl-C) delivers exactly 1 SIGINT -> graceful cleanup succeeds!
+    const sigintRes = await runSignalScenario("sigint", async (w) => {
+      process.kill(-w.pid, "SIGINT");
+    });
+    assert.equal(sigintRes.exitCode, 0);
+    assert.deepEqual(sigintRes.data.receivedSignals, ["SIGINT"]);
     assert.equal(sigintRes.data.cleanedUp, true);
 
-    // 4B. SIGTERM is forwarded cleanly.
-    const sigtermRes = await runSignalScenario("SIGTERM", "other", false);
-    assert.equal(sigtermRes.exitCode, 0);
-    assert.deepEqual(sigtermRes.data.receivedSignals, ["SIGTERM"]);
-    assert.equal(sigtermRes.data.cleanedUp, true);
-
-    // 4C. SIGHUP is forwarded cleanly.
-    const sighupRes = await runSignalScenario("SIGHUP", "other", false);
+    // 4B. SIGHUP (terminal close) is translated to SIGTERM so upstream runs power_off instead of dying!
+    const sighupRes = await runSignalScenario("sighup", async (w) => {
+      w.kill("SIGHUP");
+    });
     assert.equal(sighupRes.exitCode, 0);
-    assert.deepEqual(sighupRes.data.receivedSignals, ["SIGHUP"]);
+    assert.deepEqual(sighupRes.data.receivedSignals, ["SIGTERM"]);
     assert.equal(sighupRes.data.cleanedUp, true);
+
+    // 4C. SIGQUIT is also translated to SIGTERM so upstream runs power_off instead of dying!
+    const sigquitRes = await runSignalScenario("sigquit", async (w) => {
+      w.kill("SIGQUIT");
+    });
+    assert.equal(sigquitRes.exitCode, 0);
+    assert.deepEqual(sigquitRes.data.receivedSignals, ["SIGTERM"]);
+    assert.equal(sigquitRes.data.cleanedUp, true);
+
+    // 4D. Rapid double Ctrl-C (50ms apart) absorbs the 2nd signal during grace window -> cleanup succeeds!
+    const doubleCtrlC = await runSignalScenario("double-sigint", async (w) => {
+      process.kill(-w.pid, "SIGINT");
+      await new Promise((r) => setTimeout(r, 50));
+      process.kill(-w.pid, "SIGINT");
+    });
+    assert.equal(doubleCtrlC.exitCode, 0);
+    assert.deepEqual(doubleCtrlC.data.receivedSignals, ["SIGINT"]);
+    assert.equal(doubleCtrlC.data.cleanedUp, true);
+
+    // 4E. SIGINT followed 50ms later by SIGTERM absorbs the 2nd signal -> cleanup succeeds!
+    const mixedSignals = await runSignalScenario("sigint-then-sigterm", async (w) => {
+      w.kill("SIGINT");
+      await new Promise((r) => setTimeout(r, 50));
+      w.kill("SIGTERM");
+    });
+    assert.equal(mixedSignals.exitCode, 0);
+    assert.deepEqual(mixedSignals.data.receivedSignals, ["SIGINT"]);
+    assert.equal(mixedSignals.data.cleanedUp, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -963,7 +1211,7 @@ test("5. loadPolicy fails closed on bad types, out-of-range values, empty allowe
     assert.throws(() => loadPolicy(fakeHome), PolicyError);
     rmSync(file, { force: true });
 
-    // Symlink parent config directory for policy.json is also rejected.
+    // Symlink parent config directory (`~/.config/autodl-safe`) is rejected.
     const symlinkHome = makeTempDir("autodl-policy-symdir-");
     try {
       const attackerDir = join(symlinkHome, "attacker");
@@ -974,6 +1222,23 @@ test("5. loadPolicy fails closed on bad types, out-of-range values, empty allowe
       assert.throws(() => loadPolicy(symlinkHome), PolicyError);
     } finally {
       rmSync(symlinkHome, { recursive: true, force: true });
+    }
+
+    // L-3: A user-owned, 0700 `~/.config` symlink (dotfile manager) IS allowed when autodl-safe/policy.json are regular.
+    const dotfileHome = makeTempDir("autodl-dotfile-home-");
+    try {
+      const realCfg = join(dotfileHome, "dotfiles-config");
+      mkdirSync(join(realCfg, "autodl-safe"), { recursive: true, mode: 0o700 });
+      chmodSync(realCfg, 0o700);
+      symlinkSync(realCfg, join(dotfileHome, ".config"));
+      // Even with no policy.json, loadPolicy succeeds cleanly!
+      assert.deepEqual(loadPolicy(dotfileHome), DEFAULT_POLICY);
+      // Group/world-writable `~/.config` symlink target is still rejected!
+      chmodSync(realCfg, 0o777);
+      assert.throws(() => loadPolicy(dotfileHome), PolicyError);
+      chmodSync(realCfg, 0o700);
+    } finally {
+      rmSync(dotfileHome, { recursive: true, force: true });
     }
 
     // Lowering maxTtl without setting defaultTtl clamps defaultTtl so auto-injection stays valid!
@@ -1170,6 +1435,37 @@ test("6. Atomic 0600 token storage, symlink & loose-permission refusal, upstream
         }),
       /回读校验失败/,
     );
+
+    // 6H (L-4). Keychain exit status 44 (errSecItemNotFound) is treated as absent,
+    // while any other error (e.g. locked Keychain / denied access = status 36) MUST throw
+    // instead of silently falling back to another account's file token.
+    const notFoundExec = () => {
+      throw Object.assign(new Error("item not found"), { status: KEYCHAIN_ERR_ITEM_NOT_FOUND });
+    };
+    const lockedExec = () => {
+      throw Object.assign(new Error("keychain locked"), { status: 36 });
+    };
+    assert.equal(readKeychainToken({ execFileSyncImpl: notFoundExec, platform: "darwin" }), null);
+    assert.equal(deleteKeychainToken({ execFileSyncImpl: notFoundExec, platform: "darwin" }), false);
+    assert.throws(
+      () => readKeychainToken({ execFileSyncImpl: lockedExec, platform: "darwin" }),
+      /Keychain 失败/,
+    );
+    assert.throws(
+      () => deleteKeychainToken({ execFileSyncImpl: lockedExec, platform: "darwin" }),
+      /删除 macOS Keychain 条目失败/,
+    );
+    writeFileToken("fallback_other_acct", fakeHome);
+    assert.throws(
+      () =>
+        resolveStoredToken({
+          env: {},
+          home: fakeHome,
+          useKeychain: true,
+          keychainReader: () => readKeychainToken({ execFileSyncImpl: lockedExec, platform: "darwin" }),
+        }),
+      /Keychain 失败/,
+    );
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
@@ -1212,6 +1508,20 @@ test("7. install-skill.sh protects foreign symlinks unless --force and docs have
     });
     assert.equal(sameRes.status, 0, sameRes.stderr);
     assert.equal(readlinkSync(claudeDest), SKILL_ROOT);
+
+    // L-8: Passing `--force` alone (without --agy/--codex/--claude) still defaults to linking AGY + Codex.
+    const forceDefaultHome = makeTempDir("autodl-install-default-");
+    try {
+      const res = spawnSync("bash", [scriptPath, "--force"], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: forceDefaultHome },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(readlinkSync(join(forceDefaultHome, ".gemini", "config", "skills", "autodl")), SKILL_ROOT);
+      assert.equal(readlinkSync(join(forceDefaultHome, ".codex", "skills", "autodl")), SKILL_ROOT);
+    } finally {
+      rmSync(forceDefaultHome, { recursive: true, force: true });
+    }
 
     // Verify no zsh-incompatible `$CLI` command invocations remain in docs.
     for (const docPath of [

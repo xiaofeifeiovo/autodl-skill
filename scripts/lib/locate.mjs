@@ -20,7 +20,8 @@ function isWithin(childPath, parentPath) {
  *   - Never falls back to `AUTODL_CLI_BIN`, sibling checkouts, `PATH`, or `npx`.
  */
 export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
-  const pkgDir = join(skillRoot, "node_modules", "@minato-aqukin", "autodl-cli");
+  const nodeModulesDir = join(skillRoot, "node_modules");
+  const pkgDir = join(nodeModulesDir, "@minato-aqukin", "autodl-cli");
   const pkgJsonPath = join(pkgDir, "package.json");
   const cliPath = join(pkgDir, "dist", "cli.js");
 
@@ -31,10 +32,12 @@ export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
     };
   }
 
+  let nodeModulesReal;
   let pkgDirReal;
   let pkgJsonReal;
   let cliReal;
   try {
+    nodeModulesReal = realpathSync(nodeModulesDir);
     pkgDirReal = realpathSync(pkgDir);
     pkgJsonReal = realpathSync(pkgJsonPath);
     cliReal = realpathSync(cliPath);
@@ -45,7 +48,11 @@ export function locateUpstreamCli({ skillRoot = SKILL_ROOT } = {}) {
     };
   }
 
-  if (!isWithin(pkgJsonReal, pkgDirReal) || !isWithin(cliReal, pkgDirReal)) {
+  if (
+    !isWithin(pkgDirReal, nodeModulesReal) ||
+    !isWithin(pkgJsonReal, pkgDirReal) ||
+    !isWithin(cliReal, pkgDirReal)
+  ) {
     return {
       found: false,
       error: `上游依赖路径异常（符号链接越出依赖包目录），已拒绝加载。`,
